@@ -1,0 +1,6 @@
+{
+  "name": "SkillForge",
+  "description": "Gemini Skills Explorer with Google Search grounding and Photo-to-Video animation studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

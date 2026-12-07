@@ -34,3 +34,19 @@ The test uses `client.interactions.create` with `gemini-4-hydrogen` by default. 
 ## Android integration security
 
 The existing Android video repository currently reads `BuildConfig.GEMINI_API_KEY` and sends it directly to Google's API. That exposes the key in the distributed app. Before shipping, move Gemini calls behind an authenticated backend and validate Firebase Authentication plus Firebase App Check on every app-to-backend request. The Python smoke test here does not yet constitute a deployed backend or an authenticated production API.
+
+
+## Install Gemini developer tooling (run from the repository root)
+
+These commands install the official Gemini API developer skill and connect the Gemini documentation MCP server to a supported coding agent:
+
+```bash
+npx skills add google-gemini/gemini-skills --skill gemini-api-dev
+npx add-mcp https://gemini-api-docs-mcp.dev
+```
+
+Restart your coding agent after installation, then verify that the `gemini-api-dev` skill is listed and that the Gemini Docs MCP server is connected. Exact verification steps depend on the agent (for example, inspect its MCP server list/settings).
+
+## Create your API key
+
+I cannot create a key inside your Google account. Open https://aistudio.google.com/apikey, choose **Create API key**, and copy the key directly into your local `backend/.env`. Do not share it in chat or commit it to GitHub.

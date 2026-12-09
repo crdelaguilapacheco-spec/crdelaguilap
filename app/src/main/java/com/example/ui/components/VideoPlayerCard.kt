@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import android.content.Intent
 import android.widget.VideoView
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -11,44 +10,31 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -66,21 +52,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.FileProvider
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.DownloadUiState
 import com.example.model.GeneratedVideoClip
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
+import com.example.model.VideoSaveLocation
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.delay
 import java.io.File
@@ -89,7 +71,8 @@ import kotlin.math.roundToInt
 @Composable
 fun GeneratingProgressCard(
     progress: Float,
-    statusMessage: String
+    statusMessage: String,
+    modelName: String = "gemini-4-hydrogen"
 ) {
     val percent = (progress.coerceIn(0f, 1f) * 100).roundToInt()
     val infiniteTransition = rememberInfiniteTransition(label = "skeleton_shimmer")
@@ -167,7 +150,7 @@ fun GeneratingProgressCard(
                         modifier = Modifier.size(36.dp)
                     )
                     Text(
-                        text = "Renderizando fotogramas con gemini-omni-1.2-flash…",
+                        text = "Renderizando fotogramas con $modelName…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -198,11 +181,18 @@ fun GeneratingProgressCard(
 fun GeneratedVideoPlayerCard(
     clip: GeneratedVideoClip,
     selectedExportFormat: VideoExportFormat,
+    selectedSaveLocation: VideoSaveLocation,
     downloadState: DownloadUiState,
     onExportFormatSelected: (VideoExportFormat) -> Unit,
-    onDownloadClip: () -> Unit
+    onSaveLocationSelected: (VideoSaveLocation) -> Unit,
+    onDownloadClip: () -> Unit,
+    onSaveToCustomFolder: () -> Unit,
+    onStatusMessage: (String) -> Unit
 ) {
-    val context = LocalContext.current
+    val clipFileSizeLabel = remember(clip.localFilePath) {
+        val bytes = File(clip.localFilePath).length()
+        if (bytes > 0L) formatClipFileSize(bytes) else null
+    }
     var isPlaying by remember(clip.id) { mutableStateOf(true) }
     var videoViewRef by remember(clip.id) { mutableStateOf<VideoView?>(null) }
     var positionMs by remember(clip.id) { mutableIntStateOf(0) }
@@ -259,10 +249,13 @@ fun GeneratedVideoPlayerCard(
                     shape = RoundedCornerShape(50),
                     color = MaterialTheme.colorScheme.secondaryContainer
                 ) {
+                    val sizePart = clipFileSizeLabel?.let { " • $it" }.orEmpty()
                     Text(
-                        text = "${clip.aspectRatio.apiValue} • ${clip.durationSeconds}s • ${clip.resolution.apiValue}",
+                        text = "${clip.modelUsed} • ${clip.aspectRatio.apiValue} • ${clip.durationSeconds}s • ${clip.resolution.apiValue}$sizePart",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -295,6 +288,7 @@ fun GeneratedVideoPlayerCard(
                     AndroidView(
                         factory = { ctx ->
                             VideoView(ctx).apply {
+                                tag = clip.localFilePath
                                 setVideoPath(clip.localFilePath)
                                 setOnPreparedListener { mp ->
                                     mp.isLooping = true
@@ -336,7 +330,7 @@ fun GeneratedVideoPlayerCard(
                     ) {
                         Surface(
                             shape = CircleShape,
-                            color = Color(0xBB070B12)
+                            color = Color(0xBB060910)
                         ) {
                             IconButton(
                                 onClick = {
@@ -369,7 +363,7 @@ fun GeneratedVideoPlayerCard(
 
                         Surface(
                             shape = CircleShape,
-                            color = Color(0xBB070B12)
+                            color = Color(0xBB060910)
                         ) {
                             IconButton(
                                 onClick = {
@@ -445,269 +439,17 @@ fun GeneratedVideoPlayerCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "${stringResource(R.string.download_format_label)} • ${clip.resolution.label}",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        VideoExportFormat.entries.forEach { format ->
-                            FilterChip(
-                                selected = format == selectedExportFormat,
-                                onClick = { onExportFormatSelected(format) },
-                                label = { Text("${format.label} (.${format.extension})") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                ),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("export_format_${format.extension}")
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = selectedExportFormat.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = onDownloadClip,
-                            enabled = downloadState !is DownloadUiState.Exporting,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .testTag("download_video_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "${stringResource(R.string.download_video_cta)} ${selectedExportFormat.label}",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                val shareFile = File(clip.localFilePath)
-                                if (shareFile.exists() && shareFile.length() > 0L) {
-                                    val shareUri = FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.fileprovider",
-                                        shareFile
-                                    )
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "video/mp4"
-                                        putExtra(Intent.EXTRA_STREAM, shareUri)
-                                        putExtra(Intent.EXTRA_TEXT, "Animación creada con SkillForge")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(
-                                        Intent.createChooser(shareIntent, "Compartir animación")
-                                    )
-                                }
-                            },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("direct_share_video_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Share,
-                                contentDescription = stringResource(R.string.share_video_cta),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = stringResource(R.string.share_video_cta))
-                        }
-                    }
-
-                    when (downloadState) {
-                        is DownloadUiState.Idle -> Unit
-                        is DownloadUiState.Exporting -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                LinearProgressIndicator(
-                                    progress = { downloadState.progress.coerceIn(0f, 1f) },
-                                    color = MaterialTheme.colorScheme.primary,
-                                    trackColor = MaterialTheme.colorScheme.background,
-                                    strokeCap = StrokeCap.Round,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .testTag("download_progress_bar")
-                                )
-                                Text(
-                                    text = downloadState.message,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        is DownloadUiState.Saved -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    modifier = Modifier.weight(1f),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "Descargado: ${downloadState.fileName}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = downloadState.format.mimeType
-                                            putExtra(Intent.EXTRA_STREAM, downloadState.shareUri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(
-                                            Intent.createChooser(shareIntent, "Compartir ${downloadState.format.label}")
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .padding(start = 8.dp)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("share_video_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Share,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(stringResource(R.string.share_video_cta))
-                                }
-                            }
-                        }
-                        is DownloadUiState.Error -> {
-                            Text(
-                                text = downloadState.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun SessionClipsStrip(
-    clips: List<GeneratedVideoClip>,
-    activeClipId: String?,
-    onSelectClip: (GeneratedVideoClip) -> Unit
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            text = stringResource(R.string.recent_clips_title),
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            clips.forEach { clip ->
-                val isSelected = clip.id == activeClipId
-                val exists = remember(clip.localFilePath) { File(clip.localFilePath).exists() }
-                if (exists) {
-                    Card(
-                        shape = MaterialTheme.shapes.small,
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ),
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant
-                            }
-                        ),
-                        modifier = Modifier
-                            .width(156.dp)
-                            .clip(MaterialTheme.shapes.small)
-                            .clickable { onSelectClip(clip) }
-                            .testTag("session_clip_${clip.id}")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            AsyncImage(
-                                model = clip.sourcePhotoUri,
-                                contentDescription = "Miniatura del clip",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(72.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                            )
-                            Text(
-                                text = "${clip.aspectRatio.apiValue} • ${clip.durationSeconds}s • ${clip.resolution.apiValue}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                            Text(
-                                text = clip.prompt,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
+            VideoExportPanel(
+                clip = clip,
+                selectedExportFormat = selectedExportFormat,
+                selectedSaveLocation = selectedSaveLocation,
+                downloadState = downloadState,
+                onExportFormatSelected = onExportFormatSelected,
+                onSaveLocationSelected = onSaveLocationSelected,
+                onDownloadClip = onDownloadClip,
+                onSaveToCustomFolder = onSaveToCustomFolder,
+                onStatusMessage = onStatusMessage
+            )
         }
     }
 }

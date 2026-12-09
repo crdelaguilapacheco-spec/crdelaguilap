@@ -15,7 +15,9 @@ import com.example.model.SearchUiState
 import com.example.model.SkillForgeUiState
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
+import com.example.model.VideoGenerationModel
 import com.example.model.VideoResolution
+import com.example.model.VideoSaveLocation
 import com.example.model.VideoUiState
 import com.example.viewmodel.SkillForgeViewModel
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +65,7 @@ class SkillForgeViewModelTest {
             aspectRatio: VideoAspectRatio,
             durationSeconds: Int,
             resolution: VideoResolution,
+            videoModel: VideoGenerationModel,
             onProgressUpdate: (Float, String) -> Unit
         ): GeneratedVideoClip {
             onProgressUpdate(0.5f, "Renderizando...")
@@ -74,7 +77,8 @@ class SkillForgeViewModelTest {
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
-                interactionId = "int_123"
+                interactionId = "int_123",
+                modelUsed = videoModel.id
             )
         }
     }
@@ -83,13 +87,34 @@ class SkillForgeViewModelTest {
         override suspend fun exportClip(
             clip: GeneratedVideoClip,
             format: VideoExportFormat,
+            saveLocation: VideoSaveLocation,
             onProgress: (Float, String) -> Unit
         ): ExportedVideoResult {
             onProgress(1.0f, "Guardado")
             return ExportedVideoResult(
                 fileName = "SkillForge_test.${format.extension}",
                 format = format,
-                shareUri = clip.sourcePhotoUri
+                shareUri = clip.sourcePhotoUri,
+                savedLocationLabel = saveLocation.label,
+                fileSizeBytes = 1024L,
+                savedMediaUri = clip.sourcePhotoUri
+            )
+        }
+
+        override suspend fun exportClipToUri(
+            clip: GeneratedVideoClip,
+            format: VideoExportFormat,
+            destinationUri: Uri,
+            onProgress: (Float, String) -> Unit
+        ): ExportedVideoResult {
+            onProgress(1.0f, "Guardado")
+            return ExportedVideoResult(
+                fileName = "SkillForge_custom.${format.extension}",
+                format = format,
+                shareUri = clip.sourcePhotoUri,
+                savedLocationLabel = "Carpeta seleccionada",
+                fileSizeBytes = 1024L,
+                savedMediaUri = destinationUri
             )
         }
     }
@@ -142,18 +167,25 @@ class SkillForgeViewModelTest {
     @Test
     fun videoDurationClampsUpTo20SecondsAndResolutionFormatUpdateCleanly() {
         val vm = createViewModel()
+        assertEquals(VideoGenerationModel.FIREBASE_AI_MOTION, vm.uiState.value.videoModel)
+        assertEquals(VideoSaveLocation.GALLERY, vm.uiState.value.selectedSaveLocation)
+
         vm.onDestinationSelected(AppDestination.VIDEO_STUDIO)
         vm.onAspectRatioSelected(VideoAspectRatio.PORTRAIT_9_16)
         vm.onDurationSecondsChanged(20)
         vm.onResolutionSelected(VideoResolution.RES_1080P)
+        vm.onVideoModelSelected(VideoGenerationModel.VEO_2)
         vm.onExportFormatSelected(VideoExportFormat.MOV)
+        vm.onSaveLocationSelected(VideoSaveLocation.DOWNLOADS)
         vm.onMotionPromptChanged("Órbita suave en cámara lenta")
 
         assertEquals(AppDestination.VIDEO_STUDIO, vm.uiState.value.currentDestination)
         assertEquals(VideoAspectRatio.PORTRAIT_9_16, vm.uiState.value.aspectRatio)
         assertEquals(20, vm.uiState.value.durationSeconds)
         assertEquals(VideoResolution.RES_1080P, vm.uiState.value.resolution)
+        assertEquals(VideoGenerationModel.VEO_2, vm.uiState.value.videoModel)
         assertEquals(VideoExportFormat.MOV, vm.uiState.value.selectedExportFormat)
+        assertEquals(VideoSaveLocation.DOWNLOADS, vm.uiState.value.selectedSaveLocation)
 
         vm.onDurationSecondsChanged(30)
         assertEquals(20, vm.uiState.value.durationSeconds)
@@ -169,8 +201,95 @@ class SkillForgeViewModelTest {
     }
 
     @Test
+    fun allVideoModelsCanBeSelectedAndPresetsUpdatePrompt() {
+        val vm = createViewModel()
+        assertEquals(7, VideoGenerationModel.entries.size)
+        VideoGenerationModel.entries.forEach { model ->
+            vm.onVideoModelSelected(model)
+            assertEquals(model, vm.uiState.value.videoModel)
+            assertTrue(model.id.isNotBlank())
+            assertTrue(model.label.isNotBlank())
+            assertTrue(model.description.isNotBlank())
+        }
+        SkillCatalog.motionPresets.forEach { preset ->
+            vm.onMotionPromptChanged(preset)
+            assertEquals(preset, vm.uiState.value.motionPrompt)
+        }
+    }
+
+    @Test
     fun uiStateFilteredSkillsMatchesCaseInsensitively() {
         val state = SkillForgeUiState(skillFilterQuery = "CLI")
         assertTrue(state.filteredSkills.any { it.id == "gemini-api-cli" })
+    }
+
+    @Test
+    fun uiStateFilteredDcimFilesFiltersByTypeAndQuery() {
+        val img = com.example.data.DcimFileItem(
+            uriString = "content://dcim/IMG_20260101.jpg",
+            name = "IMG_20260101.jpg",
+            relativeFolder = "Camera",
+            mimeType = "image/jpeg",
+            sizeBytes = 2048L,
+            lastModifiedMs = 200L
+        )
+        val vid = com.example.data.DcimFileItem(
+            uriString = "content://dcim/VID_20260101.mp4",
+            name = "VID_20260101.mp4",
+            relativeFolder = "Camera",
+            mimeType = "video/mp4",
+            sizeBytes = 8192L,
+            lastModifiedMs = 100L
+        )
+        val doc = com.example.data.DcimFileItem(
+            uriString = "content://dcim/notes.txt",
+            name = "notes.txt",
+            relativeFolder = "Screenshots",
+            mimeType = "text/plain",
+            sizeBytes = 128L,
+            lastModifiedMs = 50L
+        )
+
+        val baseState = SkillForgeUiState(
+            dcimState = com.example.model.DcimUiState.Loaded(
+                treeUriString = "content://dcim",
+                folderName = "DCIM",
+                files = listOf(img, vid, doc),
+                subfolderCount = 2
+            )
+        )
+
+        assertEquals(3, baseState.filteredDcimFiles.size)
+        assertEquals(listOf(img), baseState.copy(dcimFilter = com.example.model.DcimFileFilter.IMAGES).filteredDcimFiles)
+        assertEquals(listOf(vid), baseState.copy(dcimFilter = com.example.model.DcimFileFilter.VIDEOS).filteredDcimFiles)
+        assertEquals(listOf(doc), baseState.copy(dcimFilter = com.example.model.DcimFileFilter.OTHER).filteredDcimFiles)
+        assertEquals(listOf(doc), baseState.copy(dcimSearchQuery = "screenshots").filteredDcimFiles)
+    }
+
+    @Test
+    fun skillDemoPresetsUpdateMotionPromptModelAndAspect() {
+        val vm = createViewModel()
+        assertEquals(4, SkillCatalog.skillDemoPresets.size)
+
+        SkillCatalog.skillDemoPresets.forEach { preset ->
+            vm.onSelectSkillDemoPreset(preset)
+            assertEquals(preset.prompt, vm.uiState.value.motionPrompt)
+            assertEquals(preset.recommendedModel, vm.uiState.value.videoModel)
+            assertEquals(preset.recommendedAspectRatio, vm.uiState.value.aspectRatio)
+            assertEquals(preset.skillId, vm.uiState.value.selectedSkill.id)
+        }
+    }
+
+    @Test
+    fun onAnimateSkillDemoSwitchesDestinationToVideoStudioAndPreConfigures() {
+        val vm = createViewModel()
+        val skill = SkillCatalog.skills.first { it.id == "gemini-interactions-api" }
+        vm.onAnimateSkillDemo(skill)
+
+        assertEquals(AppDestination.VIDEO_STUDIO, vm.uiState.value.currentDestination)
+        assertEquals("gemini-interactions-api", vm.uiState.value.selectedSkill.id)
+        val expectedPreset = SkillCatalog.skillDemoPresets.first { it.skillId == "gemini-interactions-api" }
+        assertEquals(expectedPreset.prompt, vm.uiState.value.motionPrompt)
+        assertEquals(expectedPreset.recommendedModel, vm.uiState.value.videoModel)
     }
 }

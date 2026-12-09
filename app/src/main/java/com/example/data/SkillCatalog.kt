@@ -66,9 +66,65 @@ object SkillCatalog {
     )
 
     val motionPresets: List<String> = listOf(
-        "Movimiento suave de cámara hacia adelante con atmósfera cinematográfica",
-        "Efecto paralaje sutil, brisa ligera y luz cálida de hora dorada",
-        "Órbita dinámica de estudio con iluminación de borde nítida y movimiento natural",
-        "Pulso neón cyberpunk vibrante con desplazamiento suave de cámara y reflejos"
+        "Zoom cinematográfico lento hacia el sujeto con luz cálida de atardecer",
+        "Efecto vértigo dolly-zoom suave con partículas flotantes doradas",
+        "Ambiente nocturno cyberpunk con reflejos neón y lluvia ligera en movimiento",
+        "Órbita de estudio 360° con bokeh luminoso y barras de cine anamórficas",
+        "Paneo lateral fluido con brisa de hora dorada y contraste cinematográfico",
+        "Transformar la iluminación en escena mágica brillante con resplandor suave"
+    )
+
+    val skillDemoPresets: List<SkillDemoPreset> = listOf(
+        SkillDemoPreset(
+            skillId = "gemini-api-cli",
+            title = "CLI Runner",
+            badge = "Terminal • CLI",
+            category = "Automatización Terminal",
+            prompt = "Demostración técnica interactiva de terminal con gemini-api-cli ejecutando comandos multimedia, escaneo de logs con tipografía monospace, resplandor verde fósforo y paneo dinámico sobre la consola.",
+            recommendedModel = com.example.model.VideoGenerationModel.FIREBASE_AI_MOTION,
+            recommendedAspectRatio = com.example.model.VideoAspectRatio.LANDSCAPE_16_9,
+            overlayMood = "terminal_scan"
+        ),
+        SkillDemoPreset(
+            skillId = "gemini-interactions-api",
+            title = "Omni Video",
+            badge = "Omni 1.2 • Video",
+            category = "Video y Audio Multimodal",
+            prompt = "Demostración de gemini-interactions-api y gemini-omni-1.2-flash animando un fotograma estático hacia video cinematográfico fluido con ondas neón púrpura y zoom continuo.",
+            recommendedModel = com.example.model.VideoGenerationModel.GEMINI_38_FLASH_DIRECTOR,
+            recommendedAspectRatio = com.example.model.VideoAspectRatio.LANDSCAPE_16_9,
+            overlayMood = "omni_pulse"
+        ),
+        SkillDemoPreset(
+            skillId = "gemini-api-dev",
+            title = "Search Grounding",
+            badge = "SDK • Live Data",
+            category = "Google Search Grounding",
+            prompt = "Demostración de gemini-api-dev con Google Search Grounding mostrando fuentes web animadas flotando sobre la escena, chips de citas verificadas y pulso de datos en tiempo real.",
+            recommendedModel = com.example.model.VideoGenerationModel.FIREBASE_AI_MOTION,
+            recommendedAspectRatio = com.example.model.VideoAspectRatio.LANDSCAPE_16_9,
+            overlayMood = "data_stream"
+        ),
+        SkillDemoPreset(
+            skillId = "gemini-live-api-dev",
+            title = "Live Stream",
+            badge = "WebSocket • Realtime",
+            category = "Audio y Voz Bidireccional",
+            prompt = "Demostración de gemini-live-api-dev con onda de audio estéreo reactiva en tiempo real, streaming WebSocket de baja latencia con partículas sónicas y destellos cian.",
+            recommendedModel = com.example.model.VideoGenerationModel.GEMINI_38_FLASH_DIRECTOR,
+            recommendedAspectRatio = com.example.model.VideoAspectRatio.LANDSCAPE_16_9,
+            overlayMood = "pulse_glow"
+        )
     )
 }
+
+data class SkillDemoPreset(
+    val skillId: String,
+    val title: String,
+    val badge: String,
+    val category: String,
+    val prompt: String,
+    val recommendedModel: com.example.model.VideoGenerationModel,
+    val recommendedAspectRatio: com.example.model.VideoAspectRatio,
+    val overlayMood: String
+)

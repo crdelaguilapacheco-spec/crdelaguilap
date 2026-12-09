@@ -5,6 +5,8 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.DcimDataSource
+import com.example.data.DcimRepository
 import com.example.data.InteractionsVideoRepository
 import com.example.data.PhotoImportDataSource
 import com.example.data.PhotoImportManager
@@ -15,6 +17,8 @@ import com.example.data.VideoAnimationDataSource
 import com.example.data.VideoExportDataSource
 import com.example.data.VideoExportManager
 import com.example.model.AppDestination
+import com.example.model.DcimFileFilter
+import com.example.model.DcimUiState
 import com.example.model.DownloadUiState
 import com.example.model.GeminiSkillInfo
 import com.example.model.GeneratedVideoClip
@@ -22,7 +26,9 @@ import com.example.model.SearchUiState
 import com.example.model.SkillForgeUiState
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
+import com.example.model.VideoGenerationModel
 import com.example.model.VideoResolution
+import com.example.model.VideoSaveLocation
 import com.example.model.VideoUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -30,6 +36,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -41,7 +48,8 @@ class SkillForgeViewModel(
     private val videoRepository: VideoAnimationDataSource,
     private val exportManager: VideoExportDataSource,
     private val photoImporter: PhotoImportDataSource = PhotoImportManager(application),
-    private val themeManager: ThemePreferenceManager? = runCatching { ThemePreferenceManager(application) }.getOrNull()
+    private val themeManager: ThemePreferenceManager? = runCatching { ThemePreferenceManager(application) }.getOrNull(),
+    private val dcimRepository: DcimDataSource = DcimRepository(application)
 ) : AndroidViewModel(application) {
 
     @Suppress("unused")
@@ -51,17 +59,31 @@ class SkillForgeViewModel(
         videoRepository = InteractionsVideoRepository(application.applicationContext),
         exportManager = VideoExportManager(application.applicationContext),
         photoImporter = PhotoImportManager(application.applicationContext),
-        themeManager = runCatching { ThemePreferenceManager(application.applicationContext) }.getOrNull()
+        themeManager = runCatching { ThemePreferenceManager(application.applicationContext) }.getOrNull(),
+        dcimRepository = DcimRepository(application.applicationContext)
     )
 
     private val _uiState = MutableStateFlow(SkillForgeUiState())
     val uiState: StateFlow<SkillForgeUiState> = _uiState.asStateFlow()
+
+    private var savedDcimTreeUri: Uri? = null
+    private var dcimScanJob: Job? = null
 
     init {
         viewModelScope.launch {
             runCatching {
                 themeManager?.darkModeFlow?.collect { isDark ->
                     _uiState.update { it.copy(isDarkMode = isDark) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            runCatching {
+                val persisted = themeManager?.dcimTreeUriFlow?.firstOrNull()
+                if (!persisted.isNullOrBlank()) {
+                    val uri = Uri.parse(persisted)
+                    savedDcimTreeUri = uri
+                    scanDcimTree(uri)
                 }
             }
         }
@@ -157,6 +179,132 @@ class SkillForgeViewModel(
         runSearch(prompt)
     }
 
+    fun onDcimFolderSelected(treeUri: Uri?) {
+        if (treeUri == null) return
+        savedDcimTreeUri = treeUri
+        viewModelScope.launch {
+            runCatching {
+                themeManager?.setDcimTreeUri(treeUri.toString())
+            }
+        }
+        scanDcimTree(treeUri)
+    }
+
+    fun refreshDcimFolder() {
+        val loaded = uiState.value.dcimState as? DcimUiState.Loaded
+        val activeUri = loaded?.treeUri ?: savedDcimTreeUri
+        if (activeUri != null && activeUri.scheme != "picked") {
+            scanDcimTree(activeUri)
+        } else if (loaded != null && loaded.treeUriString == "picked://mobile-media") {
+            viewModelScope.launch {
+                val uris = loaded.files.map { it.uri }
+                if (uris.isNotEmpty()) {
+                    val result = dcimRepository.inspectPickedUris(uris)
+                    _uiState.update {
+                        it.copy(
+                            dcimState = DcimUiState.Loaded(
+                                treeUriString = "picked://mobile-media",
+                                folderName = result.folderName,
+                                files = result.files,
+                                subfolderCount = 0
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onMobileMediaPicked(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        dcimScanJob?.cancel()
+        dcimScanJob = viewModelScope.launch {
+            val previousLoaded = _uiState.value.dcimState as? DcimUiState.Loaded
+            _uiState.update { it.copy(dcimState = DcimUiState.Loading("Almacenamiento del móvil")) }
+            try {
+                val result = dcimRepository.inspectPickedUris(uris)
+                val mergedFiles = if (previousLoaded != null) {
+                    (result.files + previousLoaded.files).distinctBy { it.uriString }
+                } else {
+                    result.files
+                }
+                _uiState.update {
+                    it.copy(
+                        dcimState = DcimUiState.Loaded(
+                            treeUriString = previousLoaded?.treeUriString ?: "picked://mobile-media",
+                            folderName = previousLoaded?.folderName ?: result.folderName,
+                            files = mergedFiles,
+                            subfolderCount = previousLoaded?.subfolderCount ?: 0
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to inspect picked mobile files", e)
+                _uiState.update {
+                    it.copy(
+                        dcimState = DcimUiState.Error(
+                            e.localizedMessage ?: "No se pudieron leer los archivos seleccionados."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun onDcimFilterSelected(filter: DcimFileFilter) {
+        _uiState.update { it.copy(dcimFilter = filter) }
+    }
+
+    fun onDcimSearchQueryChanged(query: String) {
+        _uiState.update { it.copy(dcimSearchQuery = query) }
+    }
+
+    fun animateDcimImage(imageUri: Uri) {
+        onPhotoPicked(imageUri)
+        _uiState.update { it.copy(currentDestination = AppDestination.VIDEO_STUDIO) }
+    }
+
+    private fun scanDcimTree(treeUri: Uri) {
+        dcimScanJob?.cancel()
+        dcimScanJob = viewModelScope.launch {
+            val previousName = (_uiState.value.dcimState as? DcimUiState.Loaded)?.folderName
+            _uiState.update { it.copy(dcimState = DcimUiState.Loading(previousName)) }
+            try {
+                val result = dcimRepository.scanFolderTree(treeUri)
+                _uiState.update {
+                    it.copy(
+                        dcimState = DcimUiState.Loaded(
+                            treeUriString = treeUri.toString(),
+                            folderName = result.folderName,
+                            files = result.files,
+                            subfolderCount = result.subfolderCount
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                Log.w(TAG, "DCIM folder access revoked or invalid", e)
+                savedDcimTreeUri = null
+                runCatching { themeManager?.setDcimTreeUri(null) }
+                _uiState.update {
+                    it.copy(dcimState = DcimUiState.NeedsFolderSelection)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to scan DCIM tree", e)
+                _uiState.update {
+                    it.copy(
+                        dcimState = DcimUiState.Error(
+                            e.localizedMessage ?: "No se pudieron listar los archivos de la carpeta seleccionada."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun onPhotoPicked(rawUri: Uri?) {
         if (rawUri == null) return
 
@@ -237,8 +385,71 @@ class SkillForgeViewModel(
         _uiState.update { it.copy(resolution = resolution) }
     }
 
+    fun onVideoModelSelected(model: VideoGenerationModel) {
+        _uiState.update { it.copy(videoModel = model) }
+    }
+
     fun onMotionPromptChanged(prompt: String) {
         _uiState.update { it.copy(motionPrompt = prompt) }
+    }
+
+    fun onSelectSkillDemoPreset(preset: com.example.data.SkillDemoPreset) {
+        val skill = com.example.data.SkillCatalog.skills.find { it.id == preset.skillId }
+            ?: com.example.data.SkillCatalog.skills.first()
+        _uiState.update { state ->
+            state.copy(
+                motionPrompt = preset.prompt,
+                videoModel = preset.recommendedModel,
+                aspectRatio = preset.recommendedAspectRatio,
+                selectedSkill = skill
+            )
+        }
+        if (_uiState.value.selectedPhotoUri == null) {
+            onGenerateSkillGraphicCard(skill)
+        }
+    }
+
+    fun onGenerateSkillGraphicCard(skill: GeminiSkillInfo) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isImportingPhoto = true, photoImportError = null) }
+            runCatching {
+                val (uri, dim) = com.example.data.SkillDemoGraphicGenerator.generateGraphicCard(
+                    context = getApplication<Application>().applicationContext,
+                    skill = skill,
+                    aspectRatio = _uiState.value.aspectRatio
+                )
+                _uiState.update {
+                    it.copy(
+                        selectedPhotoUri = uri,
+                        selectedPhotoDimensions = dim,
+                        isImportingPhoto = false,
+                        photoImportError = null
+                    )
+                }
+            }.onFailure { e ->
+                Log.e(TAG, "Error generating skill graphic card", e)
+                _uiState.update {
+                    it.copy(
+                        isImportingPhoto = false,
+                        photoImportError = "No se pudo generar la tarjeta gráfica del skill."
+                    )
+                }
+            }
+        }
+    }
+
+    fun onAnimateSkillDemo(skill: GeminiSkillInfo) {
+        val preset = com.example.data.SkillCatalog.skillDemoPresets.find { it.skillId == skill.id }
+        _uiState.update {
+            it.copy(
+                selectedSkill = skill,
+                currentDestination = AppDestination.VIDEO_STUDIO,
+                motionPrompt = preset?.prompt ?: "Demostración de ${skill.title} ejecutando ${skill.sampleCliCommand} con animación cinematográfica.",
+                videoModel = preset?.recommendedModel ?: VideoGenerationModel.FIREBASE_AI_MOTION,
+                aspectRatio = preset?.recommendedAspectRatio ?: VideoAspectRatio.LANDSCAPE_16_9
+            )
+        }
+        onGenerateSkillGraphicCard(skill)
     }
 
     fun onSelectClip(clip: GeneratedVideoClip) {
@@ -254,6 +465,15 @@ class SkillForgeViewModel(
         _uiState.update {
             it.copy(
                 selectedExportFormat = format,
+                downloadState = DownloadUiState.Idle
+            )
+        }
+    }
+
+    fun onSaveLocationSelected(location: VideoSaveLocation) {
+        _uiState.update {
+            it.copy(
+                selectedSaveLocation = location,
                 downloadState = DownloadUiState.Idle
             )
         }
@@ -275,6 +495,7 @@ class SkillForgeViewModel(
         val chosenRatio = snapshot.aspectRatio
         val chosenDuration = snapshot.durationSeconds
         val chosenResolution = snapshot.resolution
+        val chosenModel = snapshot.videoModel
 
         videoJob?.cancel()
         videoJob = viewModelScope.launch {
@@ -282,7 +503,7 @@ class SkillForgeViewModel(
                 it.copy(
                     videoState = VideoUiState.Generating(
                         progress = 0.08f,
-                        statusMessage = "Iniciando tarea en API Interactions…"
+                        statusMessage = "Iniciando animación con ${chosenModel.label}…"
                     ),
                     downloadState = DownloadUiState.Idle
                 )
@@ -294,6 +515,7 @@ class SkillForgeViewModel(
                     aspectRatio = chosenRatio,
                     durationSeconds = chosenDuration,
                     resolution = chosenResolution,
+                    videoModel = chosenModel,
                     onProgressUpdate = { progress, status ->
                         _uiState.update {
                             it.copy(
@@ -318,7 +540,7 @@ class SkillForgeViewModel(
                 _uiState.update {
                     it.copy(
                         videoState = VideoUiState.Error(
-                            e.localizedMessage ?: "No se pudo generar el video con gemini-omni-1.2-flash."
+                            e.localizedMessage ?: "No se pudo generar el video con ${chosenModel.label}."
                         )
                     )
                 }
@@ -329,6 +551,7 @@ class SkillForgeViewModel(
     fun downloadActiveClip() {
         val activeClip = (_uiState.value.videoState as? VideoUiState.Success)?.clip ?: return
         val format = _uiState.value.selectedExportFormat
+        val saveLocation = _uiState.value.selectedSaveLocation
 
         exportJob?.cancel()
         exportJob = viewModelScope.launch {
@@ -344,6 +567,7 @@ class SkillForgeViewModel(
                 val result = exportManager.exportClip(
                     clip = activeClip,
                     format = format,
+                    saveLocation = saveLocation,
                     onProgress = { progress, msg ->
                         _uiState.update {
                             it.copy(
@@ -361,7 +585,10 @@ class SkillForgeViewModel(
                             fileName = result.fileName,
                             format = result.format,
                             resolution = activeClip.resolution,
-                            shareUri = result.shareUri
+                            shareUri = result.shareUri,
+                            savedLocationLabel = result.savedLocationLabel,
+                            fileSizeBytes = result.fileSizeBytes,
+                            savedMediaUri = result.savedMediaUri
                         )
                     )
                 }
@@ -372,7 +599,66 @@ class SkillForgeViewModel(
                 _uiState.update {
                     it.copy(
                         downloadState = DownloadUiState.Error(
-                            e.localizedMessage ?: "No se pudo descargar el video en formato ${format.label}."
+                            e.localizedMessage ?: "No se pudo guardar el video en formato ${format.label}."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportActiveClipToUri(destinationUri: Uri?) {
+        if (destinationUri == null) return
+        val activeClip = (_uiState.value.videoState as? VideoUiState.Success)?.clip ?: return
+        val format = _uiState.value.selectedExportFormat
+
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    downloadState = DownloadUiState.Exporting(
+                        progress = 0.05f,
+                        message = "Preparando archivo ${format.label} para guardar…"
+                    )
+                )
+            }
+            try {
+                val result = exportManager.exportClipToUri(
+                    clip = activeClip,
+                    format = format,
+                    destinationUri = destinationUri,
+                    onProgress = { progress, msg ->
+                        _uiState.update {
+                            it.copy(
+                                downloadState = DownloadUiState.Exporting(
+                                    progress = progress,
+                                    message = msg
+                                )
+                            )
+                        }
+                    }
+                )
+                _uiState.update {
+                    it.copy(
+                        downloadState = DownloadUiState.Saved(
+                            fileName = result.fileName,
+                            format = result.format,
+                            resolution = activeClip.resolution,
+                            shareUri = result.shareUri,
+                            savedLocationLabel = result.savedLocationLabel,
+                            fileSizeBytes = result.fileSizeBytes,
+                            savedMediaUri = result.savedMediaUri
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Video SAF export failed", e)
+                _uiState.update {
+                    it.copy(
+                        downloadState = DownloadUiState.Error(
+                            e.localizedMessage ?: "No se pudo guardar el archivo en la carpeta seleccionada."
                         )
                     )
                 }

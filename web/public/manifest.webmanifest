@@ -1,0 +1,25 @@
+{
+  "name": "SkillForge - Gemini AI Studio & Video",
+  "short_name": "SkillForge",
+  "description": "Explorador de habilidades Gemini, rutas educativas y estudio foto a video con IA.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f17",
+  "theme_color": "#14b8a6",
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

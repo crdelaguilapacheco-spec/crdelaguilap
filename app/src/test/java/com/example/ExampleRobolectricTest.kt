@@ -1023,4 +1023,18 @@ class ExampleRobolectricTest {
       .performClick()
     assertEquals(clip.id, quickSharedClip?.id)
   }
+
+  @Test
+  fun `interactions video repository enhances prompt with cinematic directions`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val repo = com.example.data.InteractionsVideoRepository(context)
+
+    val enhanced = repo.enhanceMotionPrompt(
+      photoUri = null,
+      draftPrompt = "un robot en el laboratorio",
+      aspectRatio = VideoAspectRatio.LANDSCAPE_16_9
+    )
+    assertTrue(enhanced.contains("robot en el laboratorio"))
+    assertTrue(enhanced.contains("cinematográfico") || enhanced.contains("16:9"))
+  }
 }

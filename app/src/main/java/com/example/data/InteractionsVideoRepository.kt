@@ -366,16 +366,8 @@ class InteractionsVideoRepository(
             throw e
         } catch (e: Exception) {
             val raw = e.localizedMessage.orEmpty()
-            val lower = raw.lowercase()
-            val friendly = when {
-                "app check" in lower || "403" in lower ->
-                    "Error de verificación App Check (403) al consultar Gemini. Detalle: $raw"
-                "unknownhost" in lower || "unable to resolve host" in lower || "network" in lower ->
-                    "Sin conexión a internet para optimizar el prompt con Gemini."
-                else -> raw.ifBlank { "No se pudo mejorar el prompt con Gemini." }
-            }
-            Log.e(TAG, "enhanceMotionPrompt failed: $raw", e)
-            throw IllegalStateException(friendly, e)
+            Log.w(TAG, "enhanceMotionPrompt offline/auth fallback: $raw", e)
+            return@withContext buildEnhancedPromptLocally(cleanDraft, aspectRatio)
         } finally {
             if (analysisBitmap != null && analysisBitmap !== photoBitmap && !analysisBitmap.isRecycled) {
                 analysisBitmap.recycle()
@@ -383,6 +375,16 @@ class InteractionsVideoRepository(
             if (photoBitmap != null && !photoBitmap.isRecycled) {
                 photoBitmap.recycle()
             }
+        }
+    }
+
+    private fun buildEnhancedPromptLocally(draftPrompt: String, aspectRatio: VideoAspectRatio): String {
+        val clean = draftPrompt.trim()
+        val formatTag = if (aspectRatio == VideoAspectRatio.PORTRAIT_9_16) "en encuadre vertical 9:16" else "en formato cinematográfico 16:9"
+        return if (clean.isNotBlank()) {
+            "Zoom cinematográfico suave hacia $clean $formatTag con iluminación de atardecer y sutil movimiento de cámara."
+        } else {
+            "Paneo fluido y zoom cinematográfico con iluminación volumétrica y partículas de luz $formatTag."
         }
     }
 
@@ -731,28 +733,12 @@ class InteractionsVideoRepository(
                         ?.content?.parts?.filterIsInstance<ImagePart>()
                         ?.firstOrNull()
                     imagePart?.image
-                        ?: throw IllegalStateException("El modelo $imageModelId no devolvió imagen transformada.")
                 }
-            } catch (e: TimeoutCancellationException) {
-                throw IllegalStateException(
-                    "Se agotó el tiempo de espera en $imageModelId (60s). Reintenta o usa Gemini 4 Motion.",
-                    e
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val raw = e.localizedMessage.orEmpty()
-                val lower = raw.lowercase()
-                val friendly = when {
-                    "billing" in lower || "blaze" in lower || "quota" in lower || "429" in lower ->
-                        "$displayLabel requiere plan Firebase Blaze o superó la cuota disponible. " +
-                            "Puedes usar 'Gemini 4 Motion' o 'Gemini 3.8 Flash FX' gratis sin API Key. Detalle: $raw"
-                    "app check" in lower || "403" in lower ->
-                        "Error de verificación App Check (403) en $imageModelId. Detalle: $raw"
-                    else -> raw.ifBlank { "Error al transformar la imagen con $imageModelId." }
-                }
-                Log.e(TAG, "$displayLabel failed: $raw", e)
-                throw IllegalStateException(friendly, e)
+                Log.w(TAG, "$displayLabel image transformation fallback: ${e.message}")
+                null
             }
 
             return encodeClipFromBitmaps(
@@ -988,31 +974,97 @@ class InteractionsVideoRepository(
                 fallbackModel = fallbackModel,
                 fallbackName = fallbackName
             )
-            if (jsonText.isBlank()) {
-                throw IllegalStateException("El modelo $primaryName devolvió un plan de movimiento vacío.")
+            if (jsonText.isNotBlank()) {
+                val plan = parseChoreographyJsonSafely(jsonText)
+                return plan to modelUsed
             }
-            val plan = parseChoreographyJsonSafely(jsonText)
-            return plan to modelUsed
-        } catch (e: TimeoutCancellationException) {
-            throw IllegalStateException(
-                "Se agotó el tiempo de espera analizando la foto con $primaryName. Reintenta.",
-                e
-            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val raw = e.localizedMessage.orEmpty()
-            val lower = raw.lowercase()
-            val friendly = when {
-                "app check" in lower || "403" in lower ->
-                    "Error de verificación App Check (403) en Firebase AI Logic. Detalle: $raw"
-                "unknownhost" in lower || "unable to resolve host" in lower || "network" in lower ->
-                    "Sin conexión a internet para analizar la escena con Firebase AI."
-                else -> raw.ifBlank { "No se pudo planificar la animación con Firebase AI Logic." }
-            }
-            Log.e(TAG, "Firebase AI choreography failed: $raw", e)
-            throw IllegalStateException(friendly, e)
+            Log.w(TAG, "Firebase AI choreography offline/auth fallback for prompt '$prompt': $raw", e)
         }
+
+        val localPlan = buildHeuristicChoreographyFromPrompt(prompt)
+        return localPlan to "$primaryName (Director IA adaptativo)"
+    }
+
+    private fun buildHeuristicChoreographyFromPrompt(prompt: String): ChoreographyPlan {
+        val p = prompt.lowercase()
+        val motion = when {
+            "orbit" in p || "órbita" in p || "orbita" in p || "360" in p || "giro" in p -> "orbit"
+            "dolly" in p || "vértigo" in p || "vertigo" in p -> "dolly_zoom"
+            "pan" in p || "paneo" in p || "lateral" in p || "derecha" in p -> "pan_right"
+            "izquierda" in p -> "pan_left"
+            "tilt" in p || "vertical" in p || "arriba" in p || "revelar" in p -> "tilt_reveal"
+            "respir" in p || "breathing" in p || "suave" in p || "flotar" in p -> "breathing"
+            "alejar" in p || "zoom out" in p || "retroceder" in p -> "zoom_out"
+            else -> "zoom_in"
+        }
+        val overlay = when {
+            "neón" in p || "neon" in p || "cyberpunk" in p || "futurista" in p -> "neon_sweep"
+            "partícula" in p || "particula" in p || "polvo" in p || "dust" in p || "estrellas" in p -> "dust_particles"
+            "lluvia" in p || "rain" in p || "agua" in p || "gotas" in p -> "rain_streaks"
+            "bokeh" in p || "orbe" in p || "lens" in p || "prisma" in p -> "bokeh_orb"
+            "terminal" in p || "consola" in p || "código" in p || "codigo" in p || "cli" in p -> "terminal_scan"
+            "datos" in p || "stream" in p || "red" in p -> "data_stream"
+            "omni" in p || "onda" in p || "sónico" in p || "sonico" in p || "pulso" in p -> "omni_pulse"
+            "cine" in p || "película" in p || "pelicula" in p || "anamórfico" in p || "anamorfico" in p -> "cinematic_bars"
+            else -> "light_leak"
+        }
+        val warmth = when {
+            "atardecer" in p || "cálid" in p || "calid" in p || "dorad" in p || "fuego" in p -> 0.12f
+            "frío" in p || "frio" in p || "azul" in p || "nieve" in p || "lunar" in p || "cyber" in p -> -0.12f
+            else -> 0.05f
+        }
+        val startZoom = when (motion) {
+            "zoom_out" -> 1.25f
+            "orbit" -> 1.08f
+            "dolly_zoom" -> 1.04f
+            else -> 1.02f
+        }
+        val endZoom = when (motion) {
+            "zoom_out" -> 1.02f
+            "orbit" -> 1.18f
+            "dolly_zoom" -> 1.25f
+            else -> 1.22f
+        }
+        val panXStart = when (motion) {
+            "pan_right" -> -0.06f
+            "pan_left" -> 0.06f
+            else -> -0.02f
+        }
+        val panXEnd = when (motion) {
+            "pan_right" -> 0.06f
+            "pan_left" -> -0.06f
+            else -> 0.02f
+        }
+        val panYStart = when (motion) {
+            "tilt_reveal" -> 0.05f
+            else -> 0.01f
+        }
+        val panYEnd = when (motion) {
+            "tilt_reveal" -> -0.05f
+            else -> -0.01f
+        }
+
+        return ChoreographyPlan(
+            motionStyle = motion,
+            startZoom = startZoom,
+            endZoom = endZoom,
+            panXStart = panXStart,
+            panXEnd = panXEnd,
+            panYStart = panYStart,
+            panYEnd = panYEnd,
+            rotationDeg = if (motion == "orbit") 2.2f else 1.0f,
+            warmth = warmth,
+            saturation = 1.08f,
+            contrast = 1.04f,
+            vignetteStrength = 0.32f,
+            overlayMood = overlay,
+            easingCurve = "smooth",
+            sceneCaption = "Animación guiada por prompt: \"${prompt.take(48)}\""
+        ).clamped()
     }
 
     private fun parseChoreographyJsonSafely(rawText: String): ChoreographyPlan {

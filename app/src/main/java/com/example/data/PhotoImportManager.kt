@@ -11,7 +11,10 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -31,38 +34,59 @@ class PhotoImportManager(
     private val context: Context
 ) : PhotoImportDataSource {
 
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
     override suspend fun importPhoto(sourceUri: Uri): ImportedPhoto = withContext(Dispatchers.IO) {
-        runCatching {
-            val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-            context.contentResolver.takePersistableUriPermission(sourceUri, takeFlags)
+        val scheme = sourceUri.scheme?.lowercase()
+        if (scheme == "content") {
+            runCatching {
+                val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(sourceUri, takeFlags)
+            }
         }
 
         val targetDir = File(context.filesDir, "reference_photos").apply { mkdirs() }
+        pruneOldReferencePhotos(targetDir)
         val destFile = File(targetDir, "ref_${System.currentTimeMillis()}.jpg")
 
         var stagedTempFile: File? = null
         try {
-            val localSourceFile: File? = if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) {
-                File(sourceUri.path!!).takeIf { it.exists() && it.length() > 0L }
-            } else {
-                val tmp = File(context.cacheDir, "import_stage_${System.currentTimeMillis()}.tmp")
-                val copied = runCatching {
-                    openUriStream(sourceUri)?.use { input ->
-                        tmp.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    tmp.exists() && tmp.length() > 0L
-                }.onFailure {
-                    Log.w(TAG, "Staging stream copy failed for $sourceUri", it)
-                }.getOrDefault(false)
-
-                if (copied) {
+            val localSourceFile: File? = when {
+                scheme == "file" && !sourceUri.path.isNullOrBlank() -> {
+                    File(sourceUri.path!!).takeIf { it.exists() && it.length() > 0L }
+                }
+                scheme == "http" || scheme == "https" -> {
+                    val tmp = File(context.cacheDir, "import_url_${System.currentTimeMillis()}.tmp")
+                    downloadImageToFile(sourceUri.toString(), tmp)
                     stagedTempFile = tmp
                     tmp
-                } else {
-                    tmp.delete()
-                    null
+                }
+                else -> {
+                    val tmp = File(context.cacheDir, "import_stage_${System.currentTimeMillis()}.tmp")
+                    val copied = runCatching {
+                        openUriStream(sourceUri)?.use { input ->
+                            tmp.outputStream().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        tmp.exists() && tmp.length() > 0L
+                    }.onFailure {
+                        Log.w(TAG, "Staging stream copy failed for $sourceUri", it)
+                    }.getOrDefault(false)
+
+                    if (copied) {
+                        stagedTempFile = tmp
+                        tmp
+                    } else {
+                        tmp.delete()
+                        null
+                    }
                 }
             }
 
@@ -219,11 +243,23 @@ class PhotoImportManager(
         return Triple(finalBitmap, origW, origH)
     }
 
+    private fun pruneOldReferencePhotos(dir: File, keepCount: Int = 5) {
+        runCatching {
+            val files = dir.listFiles { f -> f.isFile && f.name.startsWith("ref_") }
+                ?.sortedByDescending { it.lastModified() }
+                ?: return
+            files.drop(keepCount).forEach { it.delete() }
+        }
+    }
+
     private fun openUriStream(uri: Uri) =
         if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
             runCatching { File(uri.path!!).inputStream() }.getOrNull()
         } else {
             runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+                ?: runCatching {
+                    context.contentResolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.createInputStream()
+                }.getOrNull()
                 ?: runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.createInputStream() }.getOrNull()
                 ?: runCatching {
                     context.contentResolver.openFileDescriptor(uri, "r")?.let {
@@ -231,4 +267,28 @@ class PhotoImportManager(
                     }
                 }.getOrNull()
         }
+
+    private fun downloadImageToFile(url: String, dest: File) {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "SkillForge-Android/1.2")
+            .get()
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IllegalStateException("No se pudo descargar la imagen (HTTP ${response.code}).")
+            }
+            val body = response.body
+                ?: throw IllegalStateException("El servidor devolvió una respuesta vacía.")
+            body.byteStream().use { input ->
+                dest.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (!dest.exists() || dest.length() <= 0L) {
+                throw IllegalStateException("La URL no devolvió datos de imagen válidos.")
+            }
+        }
+    }
 }

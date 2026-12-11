@@ -6,7 +6,10 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.DcimDataSource
+import com.example.data.DcimFileItem
 import com.example.data.DcimRepository
+import com.example.data.DeviceDownloadDataSource
+import com.example.data.DeviceFileDownloader
 import com.example.data.InteractionsVideoRepository
 import com.example.data.PhotoImportDataSource
 import com.example.data.PhotoImportManager
@@ -17,13 +20,16 @@ import com.example.data.VideoAnimationDataSource
 import com.example.data.VideoExportDataSource
 import com.example.data.VideoExportManager
 import com.example.model.AppDestination
+import com.example.model.CameraMotionPreset
 import com.example.model.DcimFileFilter
 import com.example.model.DcimUiState
+import com.example.model.DeviceDownloadUiState
 import com.example.model.DownloadUiState
 import com.example.model.GeminiSkillInfo
 import com.example.model.GeneratedVideoClip
 import com.example.model.SearchUiState
 import com.example.model.SkillForgeUiState
+import com.example.model.StudioAtmospherePreset
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
 import com.example.model.VideoGenerationModel
@@ -31,14 +37,18 @@ import com.example.model.VideoResolution
 import com.example.model.VideoSaveLocation
 import com.example.model.VideoUiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "SkillForgeViewModel"
 
@@ -49,7 +59,8 @@ class SkillForgeViewModel(
     private val exportManager: VideoExportDataSource,
     private val photoImporter: PhotoImportDataSource = PhotoImportManager(application),
     private val themeManager: ThemePreferenceManager? = runCatching { ThemePreferenceManager(application) }.getOrNull(),
-    private val dcimRepository: DcimDataSource = DcimRepository(application)
+    private val dcimRepository: DcimDataSource = DcimRepository(application),
+    private val deviceDownloader: DeviceDownloadDataSource = DeviceFileDownloader(application)
 ) : AndroidViewModel(application) {
 
     @Suppress("unused")
@@ -60,7 +71,8 @@ class SkillForgeViewModel(
         exportManager = VideoExportManager(application.applicationContext),
         photoImporter = PhotoImportManager(application.applicationContext),
         themeManager = runCatching { ThemePreferenceManager(application.applicationContext) }.getOrNull(),
-        dcimRepository = DcimRepository(application.applicationContext)
+        dcimRepository = DcimRepository(application.applicationContext),
+        deviceDownloader = DeviceFileDownloader(application.applicationContext)
     )
 
     private val _uiState = MutableStateFlow(SkillForgeUiState())
@@ -72,14 +84,21 @@ class SkillForgeViewModel(
     init {
         viewModelScope.launch {
             runCatching {
-                themeManager?.darkModeFlow?.collect { isDark ->
-                    _uiState.update { it.copy(isDarkMode = isDark) }
-                }
+                themeManager?.darkModeFlow
+                    ?.distinctUntilChanged()
+                    ?.flowOn(Dispatchers.IO)
+                    ?.collect { isDark ->
+                        _uiState.update { state ->
+                            if (state.isDarkMode == isDark) state else state.copy(isDarkMode = isDark)
+                        }
+                    }
             }
         }
         viewModelScope.launch {
             runCatching {
-                val persisted = themeManager?.dcimTreeUriFlow?.firstOrNull()
+                val persisted = withContext(Dispatchers.IO) {
+                    themeManager?.dcimTreeUriFlow?.firstOrNull()
+                }
                 if (!persisted.isNullOrBlank()) {
                     val uri = Uri.parse(persisted)
                     savedDcimTreeUri = uri
@@ -100,8 +119,10 @@ class SkillForgeViewModel(
 
     private var searchJob: Job? = null
     private var photoImportJob: Job? = null
+    private var promptEnhanceJob: Job? = null
     private var videoJob: Job? = null
     private var exportJob: Job? = null
+    private var deviceDownloadJob: Job? = null
 
     fun onDestinationSelected(destination: AppDestination) {
         _uiState.update { it.copy(currentDestination = destination) }
@@ -390,7 +411,69 @@ class SkillForgeViewModel(
     }
 
     fun onMotionPromptChanged(prompt: String) {
-        _uiState.update { it.copy(motionPrompt = prompt) }
+        _uiState.update { it.copy(motionPrompt = prompt, promptEnhanceError = null) }
+    }
+
+    fun clearMotionPrompt() {
+        promptEnhanceJob?.cancel()
+        _uiState.update {
+            it.copy(
+                motionPrompt = "",
+                isEnhancingPrompt = false,
+                promptEnhanceError = null
+            )
+        }
+    }
+
+    fun onCameraMotionSelected(motion: CameraMotionPreset) {
+        _uiState.update { it.copy(selectedCameraMotion = motion) }
+    }
+
+    fun onAtmosphereSelected(atmosphere: StudioAtmospherePreset) {
+        _uiState.update { it.copy(selectedAtmosphere = atmosphere) }
+    }
+
+    fun cancelVideoGeneration() {
+        videoJob?.cancel()
+        _uiState.update { it.copy(videoState = VideoUiState.Idle) }
+    }
+
+    fun enhanceMotionPromptWithAi() {
+        val snapshot = _uiState.value
+        promptEnhanceJob?.cancel()
+        promptEnhanceJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isEnhancingPrompt = true,
+                    promptEnhanceError = null
+                )
+            }
+            try {
+                val refined = videoRepository.enhanceMotionPrompt(
+                    photoUri = snapshot.selectedPhotoUri,
+                    draftPrompt = snapshot.motionPrompt,
+                    aspectRatio = snapshot.aspectRatio
+                )
+                _uiState.update {
+                    it.copy(
+                        motionPrompt = refined,
+                        isEnhancingPrompt = false,
+                        promptEnhanceError = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Prompt enhancement failed", e)
+                _uiState.update {
+                    it.copy(
+                        isEnhancingPrompt = false,
+                        promptEnhanceError = e.localizedMessage
+                            ?: "No se pudo optimizar el prompt con Gemini."
+                    )
+                }
+            }
+        }
     }
 
     fun onSelectSkillDemoPreset(preset: com.example.data.SkillDemoPreset) {
@@ -509,21 +592,30 @@ class SkillForgeViewModel(
                 )
             }
             try {
-                val clip = videoRepository.generateVideoFromPhoto(
+                var lastProgressEmitMs = 0L
+                var lastStatusText = ""
+                val clip = videoRepository.generateVideoWithDirector(
                     photoUri = photoUri,
                     prompt = prompt,
                     aspectRatio = chosenRatio,
                     durationSeconds = chosenDuration,
                     resolution = chosenResolution,
                     videoModel = chosenModel,
+                    cameraMotion = snapshot.selectedCameraMotion,
+                    atmosphere = snapshot.selectedAtmosphere,
                     onProgressUpdate = { progress, status ->
-                        _uiState.update {
-                            it.copy(
-                                videoState = VideoUiState.Generating(
-                                    progress = progress,
-                                    statusMessage = status
+                        val now = System.currentTimeMillis()
+                        if (now - lastProgressEmitMs >= 80L || status != lastStatusText || progress >= 0.99f) {
+                            lastProgressEmitMs = now
+                            lastStatusText = status
+                            _uiState.update {
+                                it.copy(
+                                    videoState = VideoUiState.Generating(
+                                        progress = progress,
+                                        statusMessage = status
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 )
@@ -659,6 +751,139 @@ class SkillForgeViewModel(
                     it.copy(
                         downloadState = DownloadUiState.Error(
                             e.localizedMessage ?: "No se pudo guardar el archivo en la carpeta seleccionada."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun onDownloadUrlChanged(url: String) {
+        _uiState.update {
+            it.copy(
+                downloadUrlDraft = url,
+                deviceDownloadState = if (it.deviceDownloadState is DeviceDownloadUiState.Error) {
+                    DeviceDownloadUiState.Idle
+                } else {
+                    it.deviceDownloadState
+                }
+            )
+        }
+    }
+
+    fun clearDeviceDownloadStatus() {
+        _uiState.update { it.copy(deviceDownloadState = DeviceDownloadUiState.Idle) }
+    }
+
+    fun downloadFileFromUrlToDevice(customFileName: String? = null) {
+        val url = _uiState.value.downloadUrlDraft.trim()
+        if (url.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    deviceDownloadState = DeviceDownloadUiState.Error(
+                        "Ingresa un enlace https:// para descargarlo en el móvil."
+                    )
+                )
+            }
+            return
+        }
+
+        deviceDownloadJob?.cancel()
+        deviceDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    deviceDownloadState = DeviceDownloadUiState.Downloading(
+                        progress = 0.05f,
+                        message = "Iniciando descarga al móvil…"
+                    )
+                )
+            }
+            try {
+                val result = deviceDownloader.downloadUrlToDevice(
+                    url = url,
+                    customFileName = customFileName,
+                    onProgress = { progress, msg ->
+                        _uiState.update {
+                            it.copy(
+                                deviceDownloadState = DeviceDownloadUiState.Downloading(
+                                    progress = progress,
+                                    message = msg
+                                )
+                            )
+                        }
+                    }
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        deviceDownloadState = DeviceDownloadUiState.Saved(result),
+                        downloadedFiles = listOf(result) + state.downloadedFiles.filterNot { it.id == result.id }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Invalid device download input: ${e.message}")
+                _uiState.update {
+                    it.copy(
+                        deviceDownloadState = DeviceDownloadUiState.Error(
+                            e.localizedMessage ?: "Ingresa una URL web válida (https://...) o una ruta local existente."
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Device file download failed: ${e.localizedMessage}")
+                _uiState.update {
+                    it.copy(
+                        deviceDownloadState = DeviceDownloadUiState.Error(
+                            e.localizedMessage ?: "No se pudo descargar el archivo al móvil."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveVaultItemToDownloads(item: DcimFileItem) {
+        deviceDownloadJob?.cancel()
+        deviceDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    deviceDownloadState = DeviceDownloadUiState.Downloading(
+                        progress = 0.10f,
+                        message = "Copiando ${item.name} a Descargas…"
+                    )
+                )
+            }
+            try {
+                val result = deviceDownloader.saveLocalUriToDownloads(
+                    sourceUri = item.uri,
+                    suggestedName = item.name,
+                    suggestedMimeType = item.mimeType.ifBlank { null },
+                    onProgress = { progress, msg ->
+                        _uiState.update {
+                            it.copy(
+                                deviceDownloadState = DeviceDownloadUiState.Downloading(
+                                    progress = progress,
+                                    message = msg
+                                )
+                            )
+                        }
+                    }
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        deviceDownloadState = DeviceDownloadUiState.Saved(result),
+                        downloadedFiles = listOf(result) + state.downloadedFiles.filterNot { it.id == result.id }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Vault file copy to Downloads failed", e)
+                _uiState.update {
+                    it.copy(
+                        deviceDownloadState = DeviceDownloadUiState.Error(
+                            e.localizedMessage ?: "No se pudo guardar ${item.name} en Descargas."
                         )
                     )
                 }

@@ -9,7 +9,9 @@ import android.os.Build
 import android.util.Base64
 import android.util.Log
 import com.example.BuildConfig
+import com.example.model.CameraMotionPreset
 import com.example.model.GeneratedVideoClip
+import com.example.model.StudioAtmospherePreset
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoGenerationModel
 import com.example.model.VideoResolution
@@ -36,6 +38,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -44,6 +47,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -52,8 +56,7 @@ import kotlin.math.roundToInt
 
 private const val TAG = "InteractionsVideoRepo"
 private const val INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions"
-private const val VEO_PREDICT_ENDPOINT =
-    "https://generativelanguage.googleapis.com/v1beta/models/veo-2.0-generate-001:predictLongRunning"
+private const val VEO_MODELS_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 private const val VEO_OPERATION_BASE = "https://generativelanguage.googleapis.com/v1beta/"
 private const val OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -62,6 +65,7 @@ private const val FIREBASE_PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FIREBASE_38_FLASH_MODEL = "gemini-3.8-flash"
 private const val FIREBASE_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val NANO_BANANA_MODEL = "gemini-nano-banana-2.1"
+private const val NANO_BANANA_PRO_MODEL = "gemini-3-pro-image"
 
 private const val FIREBASE_PRIMARY_TIMEOUT_MS = 25_000L
 private const val FIREBASE_FALLBACK_TIMEOUT_MS = 35_000L
@@ -95,6 +99,32 @@ interface VideoAnimationDataSource {
         videoModel: VideoGenerationModel = VideoGenerationModel.FIREBASE_AI_MOTION,
         onProgressUpdate: (Float, String) -> Unit
     ): GeneratedVideoClip
+
+    suspend fun generateVideoWithDirector(
+        photoUri: Uri,
+        prompt: String,
+        aspectRatio: VideoAspectRatio,
+        durationSeconds: Int,
+        resolution: VideoResolution,
+        videoModel: VideoGenerationModel = VideoGenerationModel.FIREBASE_AI_MOTION,
+        cameraMotion: CameraMotionPreset = CameraMotionPreset.AUTO,
+        atmosphere: StudioAtmospherePreset = StudioAtmospherePreset.AUTO,
+        onProgressUpdate: (Float, String) -> Unit
+    ): GeneratedVideoClip = generateVideoFromPhoto(
+        photoUri = photoUri,
+        prompt = prompt,
+        aspectRatio = aspectRatio,
+        durationSeconds = durationSeconds,
+        resolution = resolution,
+        videoModel = videoModel,
+        onProgressUpdate = onProgressUpdate
+    )
+
+    suspend fun enhanceMotionPrompt(
+        photoUri: Uri?,
+        draftPrompt: String,
+        aspectRatio: VideoAspectRatio
+    ): String = draftPrompt
 }
 
 class InteractionsVideoRepository(
@@ -102,6 +132,8 @@ class InteractionsVideoRepository(
 ) : VideoAnimationDataSource {
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
             .connectTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .readTimeout(150, TimeUnit.SECONDS)
@@ -247,6 +279,113 @@ class InteractionsVideoRepository(
         )
     }
 
+    private val nanoBananaProEditModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = NANO_BANANA_PRO_MODEL,
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
+            }
+        )
+    }
+
+    private fun createPromptDirectorModel(
+        modelName: String,
+        level: ThinkingLevel
+    ): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                maxOutputTokens = 512
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = content {
+                text(
+                    "Eres un director creativo de video IA en SkillForge. A partir de una fotografía (si está disponible) " +
+                        "y la idea o prompt del usuario, redacta UNA sola instrucción cinematográfica en español (máximo 220 caracteres) " +
+                        "lista para animar la foto: incluye movimiento de cámara concreto, iluminación, ritmo y efecto visual. " +
+                        "Devuelve únicamente el texto del prompt mejorado, sin comillas ni encabezados."
+                )
+            }
+        )
+
+    private val promptPrimaryModel by lazy {
+        createPromptDirectorModel(FIREBASE_PRIMARY_MODEL, ThinkingLevel.LOW)
+    }
+
+    private val promptFallbackModel by lazy {
+        createPromptDirectorModel(FIREBASE_FALLBACK_MODEL, ThinkingLevel.MINIMAL)
+    }
+
+    override suspend fun enhanceMotionPrompt(
+        photoUri: Uri?,
+        draftPrompt: String,
+        aspectRatio: VideoAspectRatio
+    ): String = withContext(Dispatchers.IO) {
+        val cleanDraft = draftPrompt.trim()
+        var photoBitmap: Bitmap? = null
+        var analysisBitmap: Bitmap? = null
+        try {
+            if (photoUri != null) {
+                photoBitmap = decodeScaledBitmap(photoUri, MAX_AI_ANALYSIS_EDGE_PX)
+                analysisBitmap = createDownscaledCopy(photoBitmap, MAX_AI_ANALYSIS_EDGE_PX)
+            }
+            val promptContent = content {
+                if (analysisBitmap != null) {
+                    image(analysisBitmap)
+                }
+                val userContext = if (cleanDraft.isNotBlank()) {
+                    "Idea del usuario: \"$cleanDraft\". "
+                } else {
+                    "El usuario aún no escribió texto; propón una animación ideal para esta escena. "
+                }
+                text(
+                    "$userContext Formato objetivo: ${aspectRatio.apiValue}. " +
+                        "Escribe el prompt optimizado de animación en español."
+                )
+            }
+            val (refined, _) = runFirebaseChoreographyWithFailover(
+                promptContent = promptContent,
+                primaryModel = promptPrimaryModel,
+                primaryName = FIREBASE_PRIMARY_MODEL,
+                fallbackModel = promptFallbackModel,
+                fallbackName = FIREBASE_FALLBACK_MODEL
+            )
+            val normalized = refined.trim().removeSurrounding("\"").trim()
+            if (normalized.isBlank()) {
+                throw IllegalStateException("El modelo no devolvió una sugerencia de prompt.")
+            }
+            normalized
+        } catch (e: TimeoutCancellationException) {
+            throw IllegalStateException(
+                "Se agotó el tiempo de espera al sugerir el prompt con Gemini. Reintenta.",
+                e
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val raw = e.localizedMessage.orEmpty()
+            val lower = raw.lowercase()
+            val friendly = when {
+                "app check" in lower || "403" in lower ->
+                    "Error de verificación App Check (403) al consultar Gemini. Detalle: $raw"
+                "unknownhost" in lower || "unable to resolve host" in lower || "network" in lower ->
+                    "Sin conexión a internet para optimizar el prompt con Gemini."
+                else -> raw.ifBlank { "No se pudo mejorar el prompt con Gemini." }
+            }
+            Log.e(TAG, "enhanceMotionPrompt failed: $raw", e)
+            throw IllegalStateException(friendly, e)
+        } finally {
+            if (analysisBitmap != null && analysisBitmap !== photoBitmap && !analysisBitmap.isRecycled) {
+                analysisBitmap.recycle()
+            }
+            if (photoBitmap != null && !photoBitmap.isRecycled) {
+                photoBitmap.recycle()
+            }
+        }
+    }
+
     override suspend fun generateVideoFromPhoto(
         photoUri: Uri,
         prompt: String,
@@ -255,26 +394,78 @@ class InteractionsVideoRepository(
         resolution: VideoResolution,
         videoModel: VideoGenerationModel,
         onProgressUpdate: (Float, String) -> Unit
+    ): GeneratedVideoClip = generateVideoWithDirector(
+        photoUri = photoUri,
+        prompt = prompt,
+        aspectRatio = aspectRatio,
+        durationSeconds = durationSeconds,
+        resolution = resolution,
+        videoModel = videoModel,
+        cameraMotion = CameraMotionPreset.AUTO,
+        atmosphere = StudioAtmospherePreset.AUTO,
+        onProgressUpdate = onProgressUpdate
+    )
+
+    override suspend fun generateVideoWithDirector(
+        photoUri: Uri,
+        prompt: String,
+        aspectRatio: VideoAspectRatio,
+        durationSeconds: Int,
+        resolution: VideoResolution,
+        videoModel: VideoGenerationModel,
+        cameraMotion: CameraMotionPreset,
+        atmosphere: StudioAtmospherePreset,
+        onProgressUpdate: (Float, String) -> Unit
     ): GeneratedVideoClip = withContext(Dispatchers.IO) {
+        val directedPrompt = enrichPromptWithDirectorHints(prompt, cameraMotion, atmosphere)
         when (videoModel) {
             VideoGenerationModel.FIREBASE_AI_MOTION -> generateChoreographedMp4(
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
                 primaryModel = hydrogenModel,
                 primaryName = FIREBASE_PRIMARY_MODEL,
                 fallbackModel = flashLiteTurboModel,
                 fallbackName = FIREBASE_FALLBACK_MODEL,
                 onProgressUpdate = onProgressUpdate
             )
-            VideoGenerationModel.GEMINI_38_FLASH_DIRECTOR -> generateChoreographedMp4(
+            VideoGenerationModel.NANO_BANANA_PRO_VIDEO -> generateWithNanoBananaMorph(
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
+                imageModel = nanoBananaProEditModel,
+                imageModelId = NANO_BANANA_PRO_MODEL,
+                displayLabel = VideoGenerationModel.NANO_BANANA_PRO_VIDEO.label,
+                onProgressUpdate = onProgressUpdate
+            )
+            VideoGenerationModel.VEO_3 -> generateWithVeo(
+                model = VideoGenerationModel.VEO_3,
+                photoUri = photoUri,
+                prompt = directedPrompt,
+                aspectRatio = aspectRatio,
+                durationSeconds = durationSeconds,
+                resolution = resolution,
+                onProgressUpdate = onProgressUpdate
+            )
+            VideoGenerationModel.GEMINI_38_FLASH_DIRECTOR -> generateChoreographedMp4(
+                photoUri = photoUri,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
+                aspectRatio = aspectRatio,
+                durationSeconds = durationSeconds,
+                resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
                 primaryModel = flash38FxModel,
                 primaryName = FIREBASE_38_FLASH_MODEL,
                 fallbackModel = flashLiteTurboModel,
@@ -283,10 +474,13 @@ class InteractionsVideoRepository(
             )
             VideoGenerationModel.GEMINI_FLASH_LITE_TURBO -> generateChoreographedMp4(
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
                 primaryModel = flashLiteTurboModel,
                 primaryName = FIREBASE_FALLBACK_MODEL,
                 fallbackModel = null,
@@ -295,23 +489,33 @@ class InteractionsVideoRepository(
             )
             VideoGenerationModel.NANO_BANANA_MORPH -> generateWithNanoBananaMorph(
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
+                imageModel = nanoBananaEditModel,
+                imageModelId = NANO_BANANA_MODEL,
+                displayLabel = VideoGenerationModel.NANO_BANANA_MORPH.label,
                 onProgressUpdate = onProgressUpdate
             )
             VideoGenerationModel.OPENROUTER_VISION -> generateWithOpenRouterVision(
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
                 onProgressUpdate = onProgressUpdate
             )
-            VideoGenerationModel.VEO_2 -> generateWithVeo2(
+            VideoGenerationModel.VEO_2 -> generateWithVeo(
+                model = VideoGenerationModel.VEO_2,
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
@@ -319,21 +523,116 @@ class InteractionsVideoRepository(
             )
             VideoGenerationModel.GEMINI_OMNI_FLASH -> generateWithOmniInteractions(
                 photoUri = photoUri,
-                prompt = prompt,
+                prompt = directedPrompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = durationSeconds,
                 resolution = resolution,
                 onProgressUpdate = onProgressUpdate
             )
+            VideoGenerationModel.GEMINI_20_FLASH_PRO -> generateChoreographedMp4(
+                photoUri = photoUri,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
+                aspectRatio = aspectRatio,
+                durationSeconds = durationSeconds,
+                resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
+                primaryModel = hydrogenModel,
+                primaryName = FIREBASE_PRIMARY_MODEL,
+                fallbackModel = flashLiteTurboModel,
+                fallbackName = FIREBASE_FALLBACK_MODEL,
+                onProgressUpdate = onProgressUpdate
+            )
+            VideoGenerationModel.GEMINI_15_PRO_CINEMATIC -> generateChoreographedMp4(
+                photoUri = photoUri,
+                prompt = directedPrompt,
+                displayPrompt = prompt,
+                aspectRatio = aspectRatio,
+                durationSeconds = durationSeconds,
+                resolution = resolution,
+                cameraMotion = cameraMotion,
+                atmosphere = atmosphere,
+                primaryModel = flash38FxModel,
+                primaryName = FIREBASE_38_FLASH_MODEL,
+                fallbackModel = hydrogenModel,
+                fallbackName = FIREBASE_PRIMARY_MODEL,
+                onProgressUpdate = onProgressUpdate
+            )
         }
+    }
+
+    private fun enrichPromptWithDirectorHints(
+        prompt: String,
+        cameraMotion: CameraMotionPreset,
+        atmosphere: StudioAtmospherePreset
+    ): String {
+        val hints = buildList {
+            cameraMotion.apiValue?.let { add("movimiento de cámara: $it (${cameraMotion.label})") }
+            atmosphere.apiValue?.let { add("atmósfera visual: $it (${atmosphere.label})") }
+        }
+        return if (hints.isEmpty()) prompt else "$prompt [${hints.joinToString(", ")}]"
+    }
+
+    private fun applyDirectorOverrides(
+        plan: ChoreographyPlan,
+        cameraMotion: CameraMotionPreset,
+        atmosphere: StudioAtmospherePreset
+    ): ChoreographyPlan {
+        val withMotion = when (cameraMotion) {
+            CameraMotionPreset.AUTO -> plan
+            CameraMotionPreset.ZOOM_IN -> plan.copy(
+                motionStyle = "zoom_in",
+                startZoom = plan.startZoom.coerceIn(1.0f, 1.08f),
+                endZoom = plan.endZoom.coerceAtLeast(1.22f)
+            )
+            CameraMotionPreset.ORBIT -> plan.copy(
+                motionStyle = "orbit",
+                startZoom = plan.startZoom.coerceAtLeast(1.08f),
+                endZoom = plan.endZoom.coerceAtLeast(1.16f)
+            )
+            CameraMotionPreset.DOLLY_ZOOM -> plan.copy(
+                motionStyle = "dolly_zoom",
+                startZoom = 1.04f,
+                endZoom = 1.24f
+            )
+            CameraMotionPreset.BREATHING -> plan.copy(
+                motionStyle = "breathing",
+                startZoom = 1.05f,
+                endZoom = 1.12f
+            )
+            CameraMotionPreset.PAN_RIGHT -> plan.copy(
+                motionStyle = "pan_right",
+                startZoom = plan.startZoom.coerceAtLeast(1.12f),
+                endZoom = plan.endZoom.coerceAtLeast(1.14f),
+                panXStart = -0.07f,
+                panXEnd = 0.07f
+            )
+            CameraMotionPreset.TILT_REVEAL -> plan.copy(
+                motionStyle = "tilt_reveal",
+                startZoom = plan.startZoom.coerceAtLeast(1.12f),
+                endZoom = plan.endZoom.coerceAtLeast(1.16f),
+                panYStart = 0.06f,
+                panYEnd = -0.06f
+            )
+        }
+        val withAtmosphere = if (atmosphere.apiValue != null) {
+            withMotion.copy(overlayMood = atmosphere.apiValue)
+        } else {
+            withMotion
+        }
+        return withAtmosphere.clamped()
     }
 
     private suspend fun generateChoreographedMp4(
         photoUri: Uri,
         prompt: String,
+        displayPrompt: String,
         aspectRatio: VideoAspectRatio,
         durationSeconds: Int,
         resolution: VideoResolution,
+        cameraMotion: CameraMotionPreset,
+        atmosphere: StudioAtmospherePreset,
         primaryModel: GenerativeModel,
         primaryName: String,
         fallbackModel: GenerativeModel?,
@@ -347,7 +646,7 @@ class InteractionsVideoRepository(
 
         try {
             onProgressUpdate(0.18f, "Diseñando coreografía desde el prompt con $primaryName…")
-            val (plan, modelUsed) = requestChoreographyFromFirebaseAi(
+            val (rawPlan, modelUsed) = requestChoreographyFromFirebaseAi(
                 analysisBitmap = analysisBitmap,
                 prompt = prompt,
                 aspectRatio = aspectRatio,
@@ -357,13 +656,14 @@ class InteractionsVideoRepository(
                 fallbackModel = fallbackModel,
                 fallbackName = fallbackName
             )
+            val plan = applyDirectorOverrides(rawPlan, cameraMotion, atmosphere)
 
             return encodeClipFromBitmaps(
                 photoUri = photoUri,
                 photoBitmap = photoBitmap,
                 targetKeyframeBitmap = null,
                 plan = plan,
-                prompt = prompt,
+                prompt = displayPrompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = clampedDuration,
                 resolution = resolution,
@@ -384,20 +684,26 @@ class InteractionsVideoRepository(
     private suspend fun generateWithNanoBananaMorph(
         photoUri: Uri,
         prompt: String,
+        displayPrompt: String,
         aspectRatio: VideoAspectRatio,
         durationSeconds: Int,
         resolution: VideoResolution,
+        cameraMotion: CameraMotionPreset,
+        atmosphere: StudioAtmospherePreset,
+        imageModel: GenerativeModel,
+        imageModelId: String,
+        displayLabel: String,
         onProgressUpdate: (Float, String) -> Unit
     ): GeneratedVideoClip {
         val clampedDuration = durationSeconds.coerceIn(3, 20)
-        onProgressUpdate(0.08f, "Preparando fotografía para transformación con $NANO_BANANA_MODEL…")
+        onProgressUpdate(0.08f, "Preparando fotografía para transformación con $imageModelId…")
         val photoBitmap = decodeScaledBitmap(photoUri, MAX_IMAGE_EDGE_PX)
         val analysisBitmap = createDownscaledCopy(photoBitmap, MAX_AI_ANALYSIS_EDGE_PX)
         var targetKeyframe: Bitmap? = null
 
         try {
             onProgressUpdate(0.16f, "Planificando cámara y ritmo con $FIREBASE_PRIMARY_MODEL…")
-            val (plan, _) = requestChoreographyFromFirebaseAi(
+            val (rawPlan, _) = requestChoreographyFromFirebaseAi(
                 analysisBitmap = analysisBitmap,
                 prompt = prompt,
                 aspectRatio = aspectRatio,
@@ -407,8 +713,9 @@ class InteractionsVideoRepository(
                 fallbackModel = flashLiteTurboModel,
                 fallbackName = FIREBASE_FALLBACK_MODEL
             )
+            val plan = applyDirectorOverrides(rawPlan, cameraMotion, atmosphere)
 
-            onProgressUpdate(0.30f, "Generando fotograma clave transformado con $NANO_BANANA_MODEL (30-60s)…")
+            onProgressUpdate(0.30f, "Generando fotograma clave transformado con $imageModelId (30-60s)…")
             targetKeyframe = try {
                 withTimeout(NANO_BANANA_TIMEOUT_MS) {
                     val editPrompt = content {
@@ -416,19 +723,19 @@ class InteractionsVideoRepository(
                         text(
                             "Reimagina y evoluciona sutilmente esta misma escena fotográfica manteniendo al sujeto " +
                                 "principal y composición coherentes para el fotograma final de una animación de video. " +
-                                "Instrucción creativa: $prompt"
+                                "Instrucción creativa: $displayPrompt"
                         )
                     }
-                    val response = nanoBananaEditModel.generateContent(editPrompt)
+                    val response = imageModel.generateContent(editPrompt)
                     val imagePart = response.candidates.firstOrNull()
                         ?.content?.parts?.filterIsInstance<ImagePart>()
                         ?.firstOrNull()
                     imagePart?.image
-                        ?: throw IllegalStateException("El modelo $NANO_BANANA_MODEL no devolvió imagen transformada.")
+                        ?: throw IllegalStateException("El modelo $imageModelId no devolvió imagen transformada.")
                 }
             } catch (e: TimeoutCancellationException) {
                 throw IllegalStateException(
-                    "Se agotó el tiempo de espera en $NANO_BANANA_MODEL (60s). Reintenta o usa Gemini 4 Motion.",
+                    "Se agotó el tiempo de espera en $imageModelId (60s). Reintenta o usa Gemini 4 Motion.",
                     e
                 )
             } catch (e: CancellationException) {
@@ -438,13 +745,13 @@ class InteractionsVideoRepository(
                 val lower = raw.lowercase()
                 val friendly = when {
                     "billing" in lower || "blaze" in lower || "quota" in lower || "429" in lower ->
-                        "Nano Banana 2.1 Morph requiere plan Firebase Blaze o superó la cuota disponible. " +
+                        "$displayLabel requiere plan Firebase Blaze o superó la cuota disponible. " +
                             "Puedes usar 'Gemini 4 Motion' o 'Gemini 3.8 Flash FX' gratis sin API Key. Detalle: $raw"
                     "app check" in lower || "403" in lower ->
-                        "Error de verificación App Check (403) en $NANO_BANANA_MODEL. Detalle: $raw"
-                    else -> raw.ifBlank { "Error al transformar la imagen con $NANO_BANANA_MODEL." }
+                        "Error de verificación App Check (403) en $imageModelId. Detalle: $raw"
+                    else -> raw.ifBlank { "Error al transformar la imagen con $imageModelId." }
                 }
-                Log.e(TAG, "Nano Banana Morph failed: $raw", e)
+                Log.e(TAG, "$displayLabel failed: $raw", e)
                 throw IllegalStateException(friendly, e)
             }
 
@@ -453,11 +760,11 @@ class InteractionsVideoRepository(
                 photoBitmap = photoBitmap,
                 targetKeyframeBitmap = targetKeyframe,
                 plan = plan,
-                prompt = prompt,
+                prompt = displayPrompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = clampedDuration,
                 resolution = resolution,
-                modelUsed = NANO_BANANA_MODEL,
+                modelUsed = imageModelId,
                 startProgress = 0.50f,
                 onProgressUpdate = onProgressUpdate
             )
@@ -477,9 +784,12 @@ class InteractionsVideoRepository(
     private suspend fun generateWithOpenRouterVision(
         photoUri: Uri,
         prompt: String,
+        displayPrompt: String,
         aspectRatio: VideoAspectRatio,
         durationSeconds: Int,
         resolution: VideoResolution,
+        cameraMotion: CameraMotionPreset,
+        atmosphere: StudioAtmospherePreset,
         onProgressUpdate: (Float, String) -> Unit
     ): GeneratedVideoClip {
         val apiKey = BuildConfig.OPENROUTER_API_KEY
@@ -566,14 +876,15 @@ class InteractionsVideoRepository(
                 ?.optString("content")
                 .orEmpty()
 
-            val plan = parseChoreographyJsonSafely(contentText)
+            val rawPlan = parseChoreographyJsonSafely(contentText)
+            val plan = applyDirectorOverrides(rawPlan, cameraMotion, atmosphere)
 
             return encodeClipFromBitmaps(
                 photoUri = photoUri,
                 photoBitmap = photoBitmap,
                 targetKeyframeBitmap = null,
                 plan = plan,
-                prompt = prompt,
+                prompt = displayPrompt,
                 aspectRatio = aspectRatio,
                 durationSeconds = clampedDuration,
                 resolution = resolution,
@@ -644,7 +955,8 @@ class InteractionsVideoRepository(
             durationSeconds = durationSeconds,
             resolution = resolution,
             interactionId = null,
-            modelUsed = modelUsed
+            modelUsed = modelUsed,
+            directorSummary = plan.sceneCaption
         )
     }
 
@@ -785,7 +1097,8 @@ class InteractionsVideoRepository(
         return false
     }
 
-    private suspend fun generateWithVeo2(
+    private suspend fun generateWithVeo(
+        model: VideoGenerationModel,
         photoUri: Uri,
         prompt: String,
         aspectRatio: VideoAspectRatio,
@@ -796,61 +1109,45 @@ class InteractionsVideoRepository(
         val apiKey = BuildConfig.GEMINI_API_KEY
         if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") {
             throw IllegalStateException(
-                "Falta configurar GEMINI_API_KEY en el panel Secrets de AI Studio para generar video con Google Veo 2.0, o selecciona 'Gemini 4 Motion' / 'Gemini 3.8 Flash FX'."
+                "Falta configurar GEMINI_API_KEY en el panel Secrets de AI Studio para generar video con ${model.label}, o selecciona 'Nano Banana Pro' / 'Gemini 4 Motion'."
             )
         }
 
-        val veoDuration = durationSeconds.coerceIn(5, 8)
-        onProgressUpdate(0.15f, "Codificando foto de referencia para Veo 2.0…")
+        val (veoDuration, veoResolution) = resolveVeoParameters(model, durationSeconds, resolution)
+        onProgressUpdate(0.15f, "Codificando foto de referencia para ${model.label}…")
         val imageBase64 = encodePhotoToBase64(photoUri)
 
+        val resTag = veoResolution?.let { "$it, " } ?: ""
         onProgressUpdate(
             0.28f,
-            "Enviando imagen a ${VideoGenerationModel.VEO_2.id} (${aspectRatio.apiValue}, ${veoDuration}s)…"
+            "Enviando imagen y prompt a ${model.id} (${aspectRatio.apiValue}, $resTag${veoDuration}s)…"
         )
-        val payload = JSONObject().apply {
-            put(
-                "instances",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("prompt", prompt)
-                        put(
-                            "image",
-                            JSONObject().apply {
-                                put("bytesBase64Encoded", imageBase64)
-                                put("mimeType", "image/jpeg")
-                            }
-                        )
-                    }
-                )
-            )
-            put(
-                "parameters",
-                JSONObject().apply {
-                    put("sampleCount", 1)
-                    put("aspectRatio", aspectRatio.apiValue)
-                    put("durationSeconds", veoDuration)
-                }
-            )
-        }
+        val payload = buildVeoRequestPayload(
+            model = model,
+            prompt = prompt,
+            imageBase64 = imageBase64,
+            aspectRatio = aspectRatio,
+            durationSeconds = durationSeconds,
+            resolution = resolution
+        )
 
         val startRequest = Request.Builder()
-            .url(VEO_PREDICT_ENDPOINT)
+            .url("${VEO_MODELS_BASE}${model.id}:predictLongRunning")
             .addHeader("Content-Type", "application/json")
             .addHeader("x-goog-api-key", apiKey)
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        var operationJson = executeJsonRequest(startRequest, VideoGenerationModel.VEO_2.label)
+        var operationJson = executeJsonRequest(startRequest, model.label)
         val operationName = operationJson.optString("name").takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("Google Veo 2.0 no devolvió identificador de operación.")
+            ?: throw IllegalStateException("${model.label} no devolvió identificador de operación.")
 
         var attempts = 0
         while (!operationJson.optBoolean("done", false) && attempts < MAX_POLL_ATTEMPTS) {
             currentCoroutineContext().ensureActive()
             attempts++
             val progress = (0.32f + (attempts.toFloat() / MAX_POLL_ATTEMPTS) * 0.56f).coerceAtMost(0.89f)
-            onProgressUpdate(progress, "Generando video con Veo 2.0 — paso $attempts…")
+            onProgressUpdate(progress, "Generando video con ${model.label} — paso $attempts…")
             delay(POLL_INTERVAL_MS)
             val pollUrl = if (operationName.startsWith("http")) {
                 operationName
@@ -862,28 +1159,28 @@ class InteractionsVideoRepository(
                 .addHeader("x-goog-api-key", apiKey)
                 .get()
                 .build()
-            operationJson = executeJsonRequest(pollReq, VideoGenerationModel.VEO_2.label)
+            operationJson = executeJsonRequest(pollReq, model.label)
         }
 
         if (!operationJson.optBoolean("done", false)) {
-            throw IllegalStateException("La generación en Google Veo 2.0 excedió el tiempo máximo de espera.")
+            throw IllegalStateException("La generación en ${model.label} excedió el tiempo máximo de espera.")
         }
 
         val opError = operationJson.optJSONObject("error")
         if (opError != null) {
             throw IllegalStateException(
-                opError.optString("message").ifBlank { "Error en Google Veo 2.0 al generar el video." }
+                opError.optString("message").ifBlank { "Error en ${model.label} al generar el video." }
             )
         }
 
-        onProgressUpdate(0.92f, "Descargando video generado por Veo 2.0…")
-        val videoBytes = extractVeoVideoBytes(operationJson, apiKey)
+        onProgressUpdate(0.92f, "Descargando video generado por ${model.label}…")
+        val videoBytes = extractVeoVideoBytes(operationJson, apiKey, model.label)
         val outputDir = File(context.filesDir, "generated_videos").apply { mkdirs() }
         val clipId = "clip_${System.currentTimeMillis()}"
         val outputFile = File(outputDir, "$clipId.mp4")
         outputFile.writeBytes(videoBytes)
 
-        onProgressUpdate(1.0f, "¡Video Veo 2.0 listo!")
+        onProgressUpdate(1.0f, "¡Video ${model.label} listo!")
         return GeneratedVideoClip(
             id = clipId,
             localFilePath = outputFile.absolutePath,
@@ -893,11 +1190,16 @@ class InteractionsVideoRepository(
             durationSeconds = veoDuration,
             resolution = resolution,
             interactionId = operationName,
-            modelUsed = VideoGenerationModel.VEO_2.id
+            modelUsed = model.id,
+            directorSummary = "Generación de video neural Foto→Video con ${model.label} guiada por tu prompt"
         )
     }
 
-    private fun extractVeoVideoBytes(operationJson: JSONObject, apiKey: String): ByteArray {
+    private fun extractVeoVideoBytes(
+        operationJson: JSONObject,
+        apiKey: String,
+        modelLabel: String
+    ): ByteArray {
         val responseNode = operationJson.optJSONObject("response")
         val genResponse = responseNode?.optJSONObject("generateVideoResponse")
             ?: responseNode?.optJSONObject("GenerateVideoResponse")
@@ -920,15 +1222,80 @@ class InteractionsVideoRepository(
                         .build()
                     client.newCall(downloadReq).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw IllegalStateException("No se pudo descargar el video Veo 2.0 (${resp.code}).")
+                            throw IllegalStateException("No se pudo descargar el video de $modelLabel (${resp.code}).")
                         }
                         return resp.body?.bytes()
-                            ?: throw IllegalStateException("El archivo descargado de Veo 2.0 está vacío.")
+                            ?: throw IllegalStateException("El archivo descargado de $modelLabel está vacío.")
                     }
                 }
             }
         }
-        throw IllegalStateException("La respuesta de Veo 2.0 no incluyó ningún video generado.")
+        throw IllegalStateException("La respuesta de $modelLabel no incluyó ningún video generado.")
+    }
+
+    companion object {
+        internal fun resolveVeoParameters(
+            model: VideoGenerationModel,
+            durationSeconds: Int,
+            resolution: VideoResolution
+        ): Pair<Int, String?> {
+            if (model == VideoGenerationModel.VEO_3) {
+                val veoResolution = when (resolution) {
+                    VideoResolution.RES_1080P, VideoResolution.RES_4K -> "1080p"
+                    VideoResolution.RES_360P, VideoResolution.RES_720P -> "720p"
+                }
+                val veoDuration = if (veoResolution == "1080p") {
+                    8
+                } else {
+                    when {
+                        durationSeconds <= 5 -> 4
+                        durationSeconds <= 7 -> 6
+                        else -> 8
+                    }
+                }
+                return veoDuration to veoResolution
+            }
+            return durationSeconds.coerceIn(5, 8) to null
+        }
+
+        internal fun buildVeoRequestPayload(
+            model: VideoGenerationModel,
+            prompt: String,
+            imageBase64: String,
+            aspectRatio: VideoAspectRatio,
+            durationSeconds: Int,
+            resolution: VideoResolution
+        ): JSONObject {
+            val (veoDuration, veoResolution) = resolveVeoParameters(model, durationSeconds, resolution)
+            return JSONObject().apply {
+                put(
+                    "instances",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("prompt", prompt)
+                            put(
+                                "image",
+                                JSONObject().apply {
+                                    put("bytesBase64Encoded", imageBase64)
+                                    put("mimeType", "image/jpeg")
+                                }
+                            )
+                        }
+                    )
+                )
+                put(
+                    "parameters",
+                    JSONObject().apply {
+                        put("sampleCount", 1)
+                        put("aspectRatio", aspectRatio.apiValue)
+                        put("durationSeconds", veoDuration)
+                        if (veoResolution != null) {
+                            put("resolution", veoResolution)
+                        }
+                    }
+                )
+            }
+        }
     }
 
     private suspend fun generateWithOmniInteractions(
@@ -1021,7 +1388,8 @@ class InteractionsVideoRepository(
             durationSeconds = clampedDuration,
             resolution = resolution,
             interactionId = interactionId,
-            modelUsed = MODEL_OMNI_VIDEO
+            modelUsed = MODEL_OMNI_VIDEO,
+            directorSummary = "Video multimodal generado vía Gemini Interactions API"
         )
     }
 
@@ -1063,37 +1431,55 @@ class InteractionsVideoRepository(
     }
 
     private fun executeJsonRequest(request: Request, modelLabel: String): JSONObject {
-        try {
-            client.newCall(request).execute().use { response ->
-                val bodyString = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val parsedMessage = runCatching {
-                        JSONObject(bodyString).optJSONObject("error")?.optString("message")
-                    }.getOrNull()
-                    val detail = parsedMessage?.takeIf { it.isNotBlank() }
-                        ?: bodyString.take(300).ifBlank { "HTTP ${response.code}" }
-                    Log.e(TAG, "$modelLabel HTTP ${response.code}: $detail")
-                    val friendlyPrefix = when (response.code) {
-                        401, 403 -> "Acceso denegado por la API (${response.code}). Verifica tu clave para $modelLabel"
-                        404 -> "Modelo o endpoint no disponible (${response.code})"
-                        429 -> "Límite de solicitudes excedido (${response.code}). Espera unos segundos e inténtalo de nuevo"
-                        500, 503, 504 -> "Servicio temporalmente saturado (${response.code}). Reintenta en un momento"
-                        else -> "Error en $modelLabel (${response.code})"
+        var lastIoError: IOException? = null
+        repeat(2) { attempt ->
+            try {
+                client.newCall(request).execute().use { response ->
+                    val bodyString = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val parsedMessage = runCatching {
+                            JSONObject(bodyString).optJSONObject("error")?.optString("message")
+                        }.getOrNull()
+                        val detail = parsedMessage?.takeIf { it.isNotBlank() }
+                            ?: bodyString.take(300).ifBlank { "HTTP ${response.code}" }
+                        Log.e(TAG, "$modelLabel HTTP ${response.code}: $detail")
+                        val friendlyPrefix = when (response.code) {
+                            401, 403 -> "Acceso denegado por la API (${response.code}). Verifica tu clave para $modelLabel"
+                            404 -> "Modelo o endpoint no disponible (${response.code})"
+                            429 -> "Límite de solicitudes excedido (${response.code}). Espera unos segundos e inténtalo de nuevo"
+                            500, 503, 504 -> "Servicio temporalmente saturado (${response.code}). Reintenta en un momento"
+                            else -> "Error en $modelLabel (${response.code})"
+                        }
+                        throw IllegalStateException("$friendlyPrefix: $detail")
                     }
-                    throw IllegalStateException("$friendlyPrefix: $detail")
+                    if (bodyString.isBlank()) {
+                        throw IllegalStateException("La API de $modelLabel devolvió una respuesta vacía.")
+                    }
+                    return JSONObject(bodyString)
                 }
-                if (bodyString.isBlank()) {
-                    throw IllegalStateException("La API de $modelLabel devolvió una respuesta vacía.")
+            } catch (e: UnknownHostException) {
+                throw IllegalStateException("Sin conexión a internet. Verifica tu red móvil o Wi-Fi.", e)
+            } catch (e: SocketTimeoutException) {
+                lastIoError = e
+                if (attempt == 1) {
+                    throw IllegalStateException("Tiempo de espera agotado al conectar con $modelLabel.", e)
                 }
-                return JSONObject(bodyString)
+                Log.w(TAG, "$modelLabel timed out; retrying once", e)
+            } catch (e: SocketException) {
+                lastIoError = e
+                if (attempt == 1) {
+                    throw IllegalStateException("Conexión interrumpida con $modelLabel: ${e.localizedMessage}", e)
+                }
+                Log.w(TAG, "$modelLabel socket abort (${e.localizedMessage}); retrying once", e)
+            } catch (e: IOException) {
+                lastIoError = e
+                if (attempt == 1) {
+                    throw IllegalStateException("Error de red al comunicarse con la API: ${e.localizedMessage}", e)
+                }
+                Log.w(TAG, "$modelLabel IO error (${e.localizedMessage}); retrying once", e)
             }
-        } catch (e: UnknownHostException) {
-            throw IllegalStateException("Sin conexión a internet. Verifica tu red móvil o Wi-Fi.", e)
-        } catch (e: SocketTimeoutException) {
-            throw IllegalStateException("Tiempo de espera agotado al conectar con $modelLabel.", e)
-        } catch (e: IOException) {
-            throw IllegalStateException("Error de red al comunicarse con la API: ${e.localizedMessage}", e)
         }
+        throw IllegalStateException("Error de red al comunicarse con $modelLabel: ${lastIoError?.localizedMessage}", lastIoError)
     }
 
     private fun extractVideoBytes(responseJson: JSONObject, apiKey: String): ByteArray {

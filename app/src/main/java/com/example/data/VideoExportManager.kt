@@ -68,7 +68,7 @@ class VideoExportManager(
         }
 
         onProgress(0.65f, "Guardando en $locationLabel…")
-        val savedMediaUri = saveToMediaStoreOrAppStorage(
+        val writeResult = saveToMediaStoreOrAppStorage(
             sourceFile = preparedFile,
             fileName = fileName,
             format = format,
@@ -77,20 +77,14 @@ class VideoExportManager(
             onProgress(0.65f + p * 0.35f, "Guardando en $locationLabel…")
         }
 
-        val shareUri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            preparedFile
-        )
-
         onProgress(1.0f, "Guardado: $fileName")
         ExportedVideoResult(
             fileName = fileName,
             format = format,
-            shareUri = shareUri,
-            savedLocationLabel = locationLabel,
+            shareUri = writeResult.shareUri,
+            savedLocationLabel = writeResult.locationLabel,
             fileSizeBytes = preparedFile.length(),
-            savedMediaUri = savedMediaUri ?: shareUri
+            savedMediaUri = writeResult.mediaUri
         )
     }
 
@@ -343,79 +337,80 @@ class VideoExportManager(
         format: VideoExportFormat,
         saveLocation: VideoSaveLocation,
         onProgress: (Float) -> Unit
-    ): Uri? {
+    ): PublicStorageWriteResult {
         val total = sourceFile.length().coerceAtLeast(1L)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val cacheShareUri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            sourceFile
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && saveLocation == VideoSaveLocation.GALLERY) {
             val resolver = context.contentResolver
-            val (collectionUri, values) = when (saveLocation) {
-                VideoSaveLocation.GALLERY -> {
-                    if (format == VideoExportFormat.M4A) {
-                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to ContentValues().apply {
-                            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                            put(MediaStore.Audio.Media.MIME_TYPE, format.mimeType)
-                            put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/SkillForge")
-                            put(MediaStore.Audio.Media.IS_PENDING, 1)
-                        }
-                    } else {
-                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI to ContentValues().apply {
-                            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                            put(MediaStore.Video.Media.MIME_TYPE, format.mimeType)
-                            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SkillForge")
-                            put(MediaStore.Video.Media.IS_PENDING, 1)
-                        }
-                    }
-                }
-                VideoSaveLocation.DOWNLOADS -> {
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI to ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, format.mimeType)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SkillForge")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                }
+            val (collectionUri, relativePath, label) = if (format == VideoExportFormat.M4A) {
+                Triple(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MUSIC}/SkillForge",
+                    "Música/SkillForge"
+                )
+            } else {
+                Triple(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MOVIES}/SkillForge",
+                    "Galería (Movies/SkillForge)"
+                )
             }
 
-            val uri = resolver.insert(collectionUri, values)
-                ?: throw IllegalStateException("No se pudo crear el archivo en el almacenamiento del dispositivo.")
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(sourceFile).use { input ->
-                        val buffer = ByteArray(16 * 1024)
-                        var written = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            out.write(buffer, 0, read)
-                            written += read
-                            onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                        }
-                    }
-                } ?: throw IllegalStateException("No se pudo abrir el flujo de escritura en el dispositivo.")
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, format.mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
 
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+            val uri = runCatching { resolver.insert(collectionUri, values) }.getOrNull()
+            if (uri != null) {
+                val writeOutcome = runCatching {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(sourceFile).use { input ->
+                            val buffer = ByteArray(16 * 1024)
+                            var written = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                written += read
+                                onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                            }
+                        }
+                    } ?: throw IllegalStateException("No se pudo abrir el flujo de escritura.")
+
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
                 }
-                resolver.update(uri, doneValues, null, null)
-                return uri
-            } catch (e: Exception) {
-                resolver.delete(uri, null, null)
-                throw e
+                if (writeOutcome.isSuccess) {
+                    return PublicStorageWriteResult(
+                        mediaUri = uri,
+                        shareUri = cacheShareUri,
+                        locationLabel = label
+                    )
+                } else {
+                    runCatching { resolver.delete(uri, null, null) }
+                }
             }
-        } else {
-            val dirType = when (saveLocation) {
-                VideoSaveLocation.GALLERY -> Environment.DIRECTORY_MOVIES
-                VideoSaveLocation.DOWNLOADS -> Environment.DIRECTORY_DOWNLOADS
-            }
-            val dir = context.getExternalFilesDir(dirType)
-                ?: File(context.filesDir, "exports_local").apply { mkdirs() }
-            val dest = File(dir, fileName)
-            copyFileWithProgress(sourceFile, dest, onProgress)
-            return FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                dest
-            )
         }
+
+        // Downloads location or fallback when Gallery MediaStore rejects container MIME (e.g. .mov/.3gp)
+        return DeviceFileDownloader.saveFileToPublicDownloads(
+            context = context,
+            sourceFile = sourceFile,
+            fileName = fileName,
+            mimeType = format.mimeType,
+            subfolder = "SkillForge",
+            onProgress = onProgress
+        )
     }
 
     private fun mapExtractorSampleFlags(sampleFlags: Int): Int {

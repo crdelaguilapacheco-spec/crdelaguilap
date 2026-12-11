@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Share
@@ -40,7 +42,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,13 +58,20 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.produceState
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
+import com.example.data.ClipboardHelper
+import com.example.data.DeviceFileDownloader
+import com.example.data.ShareIntentHelper
 import com.example.model.DownloadUiState
 import com.example.model.GeneratedVideoClip
 import com.example.model.VideoExportFormat
 import com.example.model.VideoSaveLocation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -76,6 +88,19 @@ fun VideoExportPanel(
     onStatusMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    var showShareDialog by remember { mutableStateOf(false) }
+
+    if (showShareDialog) {
+        val saved = downloadState as? DownloadUiState.Saved
+        VideoShareSheetDialog(
+            clip = clip,
+            savedMediaUri = saved?.savedMediaUri ?: saved?.shareUri,
+            savedFormat = saved?.format,
+            onDismiss = { showShareDialog = false },
+            onSaveClick = onDownloadClip,
+            onStatusMessage = onStatusMessage
+        )
+    }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -174,24 +199,7 @@ fun VideoExportPanel(
                 }
 
                 OutlinedButton(
-                    onClick = {
-                        val savedState = downloadState as? DownloadUiState.Saved
-                        if (savedState != null) {
-                            shareMediaUri(
-                                context = context,
-                                uri = savedState.shareUri,
-                                mimeType = savedState.format.mimeType,
-                                title = savedState.fileName,
-                                onError = onStatusMessage
-                            )
-                        } else {
-                            shareRawClipFile(
-                                context = context,
-                                clip = clip,
-                                onError = onStatusMessage
-                            )
-                        }
-                    },
+                    onClick = { showShareDialog = true },
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
@@ -330,6 +338,69 @@ fun VideoExportPanel(
                                     Text(stringResource(R.string.share_video_cta))
                                 }
                             }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!DeviceFileDownloader.openSystemDownloadsFolder(context)) {
+                                            onStatusMessage("Archivo guardado en ${downloadState.savedLocationLabel}.")
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("open_video_downloads_folder_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Descargas",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val uriRef = downloadState.savedMediaUri ?: downloadState.shareUri
+                                        val pathText = "${downloadState.savedLocationLabel}/${downloadState.fileName} ($uriRef)"
+                                        val copied = ClipboardHelper.copyText(
+                                            context = context,
+                                            label = "Ruta de video SkillForge",
+                                            text = pathText
+                                        )
+                                        onStatusMessage(
+                                            if (copied) "Ruta copiada: ${downloadState.savedLocationLabel}/${downloadState.fileName}"
+                                            else "No se pudo copiar la ruta al portapapeles."
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("copy_exported_video_path_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = stringResource(R.string.share_sheet_copy_path),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Copiar ruta",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -367,7 +438,11 @@ fun SessionClipsStrip(
         ) {
             clips.forEach { clip ->
                 val isSelected = clip.id == activeClipId
-                val exists = remember(clip.localFilePath) { File(clip.localFilePath).exists() }
+                val exists by produceState(initialValue = true, key1 = clip.localFilePath) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching { File(clip.localFilePath).exists() }.getOrDefault(false)
+                    }
+                }
                 if (exists) {
                     Card(
                         shape = RoundedCornerShape(14.dp),
@@ -391,8 +466,15 @@ fun SessionClipsStrip(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Box {
+                                val thumbReq = remember(clip.sourcePhotoUri, context) {
+                                    ImageRequest.Builder(context)
+                                        .data(clip.sourcePhotoUri)
+                                        .size(344, 180)
+                                        .crossfade(true)
+                                        .build()
+                                }
                                 AsyncImage(
-                                    model = clip.sourcePhotoUri,
+                                    model = thumbReq,
                                     contentDescription = "Miniatura del clip",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
@@ -454,27 +536,11 @@ private fun shareRawClipFile(
     clip: GeneratedVideoClip,
     onError: (String) -> Unit
 ) {
-    val shareFile = File(clip.localFilePath)
-    if (!shareFile.exists() || shareFile.length() <= 0L) {
-        onError("El archivo de video aún no está disponible para compartir.")
-        return
-    }
-    runCatching {
-        val shareUri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            shareFile
-        )
-        shareMediaUri(
-            context = context,
-            uri = shareUri,
-            mimeType = "video/mp4",
-            title = shareFile.name,
-            onError = onError
-        )
-    }.onFailure {
-        onError("No se pudo preparar el archivo para compartir.")
-    }
+    ShareIntentHelper.shareGeneratedVideo(
+        context = context,
+        clip = clip,
+        onError = onError
+    )
 }
 
 private fun shareMediaUri(
@@ -495,6 +561,9 @@ private fun shareMediaUri(
         }
         val chooser = Intent.createChooser(shareIntent, "Compartir animación").apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         context.startActivity(chooser)
     }.onFailure {
@@ -513,7 +582,13 @@ private fun openExportedMediaUri(
             setDataAndType(uri, mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(viewIntent, "Abrir animación con"))
+        val chooser = Intent.createChooser(viewIntent, "Abrir animación con").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        context.startActivity(chooser)
     }.onFailure {
         onError("No hay un reproductor disponible para abrir $mimeType directamente.")
     }

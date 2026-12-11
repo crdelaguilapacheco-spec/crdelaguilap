@@ -2,6 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <files-path name="generated_videos" path="generated_videos/" />
     <files-path name="apk_files" path="." />
-    <external-files-path name="exported_videos" path="Download/" />
+    <external-files-path name="exported_videos" path="." />
     <cache-path name="shared_videos" path="." />
 </paths>

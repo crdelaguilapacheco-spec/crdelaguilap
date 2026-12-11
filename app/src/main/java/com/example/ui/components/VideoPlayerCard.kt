@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,24 +24,32 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,27 +61,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
+import com.example.data.ShareIntentHelper
 import com.example.model.DownloadUiState
 import com.example.model.GeneratedVideoClip
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
 import com.example.model.VideoSaveLocation
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
+
+private class VideoViewHolder {
+    var view: VideoView? = null
+}
 
 @Composable
 fun GeneratingProgressCard(
     progress: Float,
     statusMessage: String,
-    modelName: String = "gemini-4-hydrogen"
+    modelName: String = "gemini-4-hydrogen",
+    onCancel: (() -> Unit)? = null
 ) {
     val percent = (progress.coerceIn(0f, 1f) * 100).roundToInt()
     val infiniteTransition = rememberInfiniteTransition(label = "skeleton_shimmer")
@@ -173,6 +192,31 @@ fun GeneratingProgressCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            if (onCancel != null) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("cancel_video_generation_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.cancel_generation),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
         }
     }
 }
@@ -187,31 +231,41 @@ fun GeneratedVideoPlayerCard(
     onSaveLocationSelected: (VideoSaveLocation) -> Unit,
     onDownloadClip: () -> Unit,
     onSaveToCustomFolder: () -> Unit,
-    onStatusMessage: (String) -> Unit
+    onStatusMessage: (String) -> Unit,
+    onShareClip: ((GeneratedVideoClip) -> Unit)? = null
 ) {
-    val clipFileSizeLabel = remember(clip.localFilePath) {
-        val bytes = File(clip.localFilePath).length()
-        if (bytes > 0L) formatClipFileSize(bytes) else null
+    val context = LocalContext.current
+    val clipFileSizeLabel by androidx.compose.runtime.produceState<String?>(
+        initialValue = null,
+        key1 = clip.localFilePath
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val bytes = runCatching { File(clip.localFilePath).length() }.getOrDefault(0L)
+            if (bytes > 0L) formatClipFileSize(bytes) else null
+        }
     }
     var isPlaying by remember(clip.id) { mutableStateOf(true) }
-    var videoViewRef by remember(clip.id) { mutableStateOf<VideoView?>(null) }
-    var positionMs by remember(clip.id) { mutableIntStateOf(0) }
+    var isPrepared by remember(clip.id) { mutableStateOf(false) }
+    val viewHolder = remember(clip.id) { VideoViewHolder() }
     var totalDurationMs by remember(clip.id) { mutableIntStateOf(clip.durationSeconds * 1000) }
-    var isScrubbing by remember(clip.id) { mutableStateOf(false) }
+    var playbackError by remember(clip.id) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(clip.id, isPlaying, videoViewRef) {
-        while (true) {
-            val vv = videoViewRef
-            if (vv != null && !isScrubbing) {
-                runCatching {
-                    if (vv.duration > 0) {
-                        totalDurationMs = vv.duration
-                    }
-                    positionMs = vv.currentPosition.coerceIn(0, totalDurationMs.coerceAtLeast(1))
-                    isPlaying = vv.isPlaying
-                }
+    LaunchedEffect(clip.id, clip.localFilePath) {
+        isPrepared = false
+        playbackError = null
+        val view = viewHolder.view
+        if (view != null && view.tag != clip.localFilePath) {
+            view.tag = clip.localFilePath
+            runCatching { view.setVideoPath(clip.localFilePath) }
+        }
+    }
+
+    DisposableEffect(clip.id) {
+        onDispose {
+            runCatching {
+                viewHolder.view?.stopPlayback()
             }
-            delay(200L)
+            viewHolder.view = null
         }
     }
 
@@ -289,38 +343,65 @@ fun GeneratedVideoPlayerCard(
                         factory = { ctx ->
                             VideoView(ctx).apply {
                                 tag = clip.localFilePath
-                                setVideoPath(clip.localFilePath)
                                 setOnPreparedListener { mp ->
-                                    mp.isLooping = true
-                                    if (duration > 0) {
-                                        totalDurationMs = duration
+                                    runCatching { mp.isLooping = true }
+                                    isPrepared = true
+                                    playbackError = null
+                                    val dur = runCatching { duration }.getOrDefault(0)
+                                    if (dur > 0) {
+                                        totalDurationMs = dur
                                     }
-                                    start()
-                                    isPlaying = true
+                                    if (isPlaying) {
+                                        runCatching { start() }
+                                    }
                                 }
                                 setOnCompletionListener { mp ->
-                                    mp.seekTo(0)
-                                    mp.start()
-                                    isPlaying = true
+                                    runCatching {
+                                        mp.seekTo(0)
+                                        if (isPlaying) {
+                                            mp.start()
+                                        }
+                                    }
                                 }
-                                setOnErrorListener { _, _, _ -> true }
-                                videoViewRef = this
-                                start()
+                                setOnErrorListener { _, what, extra ->
+                                    isPrepared = false
+                                    isPlaying = false
+                                    playbackError = "Error al reproducir clip ($what/$extra)."
+                                    true
+                                }
+                                viewHolder.view = this
+                                runCatching { setVideoPath(clip.localFilePath) }
                             }
                         },
                         update = { view ->
+                            viewHolder.view = view
                             if (view.tag != clip.localFilePath) {
                                 view.tag = clip.localFilePath
-                                view.setVideoPath(clip.localFilePath)
-                                view.start()
-                                isPlaying = true
-                            } else if (!view.isPlaying && isPlaying) {
-                                view.start()
+                                view.post {
+                                    isPrepared = false
+                                    playbackError = null
+                                    runCatching { view.setVideoPath(clip.localFilePath) }
+                                }
                             }
-                            videoViewRef = view
                         },
                         modifier = Modifier.fillMaxSize()
                     )
+
+                    if (playbackError != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xCC060910))
+                                .padding(12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = playbackError!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White
+                            )
+                        }
+                    }
 
                     Row(
                         modifier = Modifier
@@ -334,13 +415,14 @@ fun GeneratedVideoPlayerCard(
                         ) {
                             IconButton(
                                 onClick = {
-                                    val vv = videoViewRef
-                                    if (vv != null) {
-                                        if (vv.isPlaying) {
-                                            vv.pause()
+                                    val vv = viewHolder.view
+                                    if (vv != null && isPrepared) {
+                                        val playingNow = runCatching { vv.isPlaying }.getOrDefault(false)
+                                        if (playingNow) {
+                                            runCatching { vv.pause() }
                                             isPlaying = false
                                         } else {
-                                            vv.start()
+                                            runCatching { vv.start() }
                                             isPlaying = true
                                         }
                                     }
@@ -367,11 +449,12 @@ fun GeneratedVideoPlayerCard(
                         ) {
                             IconButton(
                                 onClick = {
-                                    val vv = videoViewRef
-                                    if (vv != null) {
-                                        vv.seekTo(0)
-                                        vv.start()
-                                        positionMs = 0
+                                    val vv = viewHolder.view
+                                    if (vv != null && isPrepared) {
+                                        runCatching {
+                                            vv.seekTo(0)
+                                            vv.start()
+                                        }
                                         isPlaying = true
                                     }
                                 },
@@ -390,54 +473,77 @@ fun GeneratedVideoPlayerCard(
                 }
             }
 
-            val safeMax = totalDurationMs.coerceAtLeast(1)
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Slider(
-                    value = positionMs.coerceIn(0, safeMax).toFloat(),
-                    onValueChange = { newValue ->
-                        isScrubbing = true
-                        positionMs = newValue.roundToInt()
-                    },
-                    onValueChangeFinished = {
-                        videoViewRef?.seekTo(positionMs)
-                        isScrubbing = false
-                    },
-                    valueRange = 0f..safeMax.toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.secondary,
-                        activeTrackColor = MaterialTheme.colorScheme.secondary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("video_playback_progress_bar")
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+            PlaybackProgressBar(
+                clipId = clip.id,
+                viewHolder = viewHolder,
+                isPrepared = isPrepared,
+                isPlaying = isPlaying,
+                initialTotalMs = totalDurationMs,
+                onTotalDurationKnown = { known -> totalDurationMs = known },
+                onPlayingStateChanged = { active -> isPlaying = active }
+            )
+
+            if (clip.directorSummary.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = formatMillis(positionMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = formatMillis(safeMax),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "Dirección IA: ${clip.directorSummary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .testTag("director_summary_text")
                     )
                 }
             }
 
             Text(
-                text = clip.prompt,
+                text = "Prompt: ${clip.prompt}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
+
+            val savedExport = downloadState as? DownloadUiState.Saved
+            FilledTonalButton(
+                onClick = {
+                    if (onShareClip != null) {
+                        onShareClip(clip)
+                    } else {
+                        ShareIntentHelper.shareGeneratedVideo(
+                            context = context,
+                            clip = clip,
+                            savedMediaUri = savedExport?.shareUri ?: savedExport?.savedMediaUri,
+                            savedFormat = savedExport?.format,
+                            onError = onStatusMessage
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("quick_share_video_intent_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Share,
+                    contentDescription = stringResource(R.string.share_video_direct_cta),
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.share_video_direct_cta),
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             VideoExportPanel(
                 clip = clip,
@@ -451,6 +557,83 @@ fun GeneratedVideoPlayerCard(
                 onStatusMessage = onStatusMessage
             )
         }
+    }
+}
+
+@Composable
+private fun PlaybackProgressBar(
+    clipId: String,
+    viewHolder: VideoViewHolder,
+    isPrepared: Boolean,
+    isPlaying: Boolean,
+    initialTotalMs: Int,
+    onTotalDurationKnown: (Int) -> Unit,
+    onPlayingStateChanged: (Boolean) -> Unit
+) {
+    var currentPositionMs by remember(clipId) { mutableIntStateOf(0) }
+    var isScrubbing by remember(clipId) { mutableStateOf(false) }
+
+    LaunchedEffect(clipId, isPrepared, isPlaying, isScrubbing) {
+        if (!isPrepared || !isPlaying || isScrubbing) return@LaunchedEffect
+        while (true) {
+            val vv = viewHolder.view ?: break
+            val dur = runCatching { vv.duration }.getOrDefault(0)
+            if (dur > 0 && dur != initialTotalMs) {
+                onTotalDurationKnown(dur)
+            }
+            val pos = runCatching { vv.currentPosition }.getOrDefault(currentPositionMs)
+            currentPositionMs = pos.coerceAtLeast(0)
+            if (!runCatching { vv.isPlaying }.getOrDefault(true)) {
+                val currentlyAtEnd = dur > 0 && pos >= dur - 80
+                if (currentlyAtEnd) {
+                    onPlayingStateChanged(false)
+                }
+            }
+            delay(250)
+        }
+    }
+
+    val safeTotal = initialTotalMs.coerceAtLeast(1000)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = formatMillis(currentPositionMs),
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFontFamily,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Slider(
+            value = currentPositionMs.toFloat().coerceIn(0f, safeTotal.toFloat()),
+            onValueChange = { target ->
+                isScrubbing = true
+                currentPositionMs = target.roundToInt()
+            },
+            onValueChangeFinished = {
+                if (isPrepared) {
+                    runCatching { viewHolder.view?.seekTo(currentPositionMs) }
+                }
+                isScrubbing = false
+            },
+            valueRange = 0f..safeTotal.toFloat(),
+            enabled = isPrepared,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.secondary,
+                activeTrackColor = MaterialTheme.colorScheme.secondary
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("video_playback_progress_bar")
+        )
+        Text(
+            text = formatMillis(safeTotal),
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFontFamily,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

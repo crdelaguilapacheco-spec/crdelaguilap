@@ -2,6 +2,7 @@ package com.example.model
 
 import android.net.Uri
 import com.example.data.DcimFileItem
+import com.example.data.DeviceDownloadResult
 import com.example.data.SkillCatalog
 
 enum class AppDestination {
@@ -104,6 +105,22 @@ enum class VideoGenerationModel(
         badgeText = "Sin API Key",
         description = "Director cinematográfico equilibrado con análisis multimodal y failover automático."
     ),
+    NANO_BANANA_PRO_VIDEO(
+        id = "gemini-3-pro-image",
+        label = "Nano Banana Pro",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.FIREBASE_AI_IMAGE,
+        badgeText = "Foto→Video IA",
+        description = "Transforma tu foto en escena animada desde el prompt con Gemini 3 Pro Image y Firebase AI (sin API Key)."
+    ),
+    VEO_3(
+        id = "veo-3.0-generate-001",
+        label = "Google Veo 3.0",
+        requiresApiKey = true,
+        authType = VideoModelAuthType.GEMINI_API,
+        badgeText = "Veo 3 • HD",
+        description = "Generación neural Foto a Video HD (720p/1080p, 4-8s) directamente desde tu foto y prompt con GEMINI_API_KEY."
+    ),
     GEMINI_38_FLASH_DIRECTOR(
         id = "gemini-3.8-flash",
         label = "Gemini 3.8 Flash FX",
@@ -151,6 +168,22 @@ enum class VideoGenerationModel(
         authType = VideoModelAuthType.GEMINI_API,
         badgeText = "API Cloud",
         description = "Video multimodal mediante Gemini Interactions API con GEMINI_API_KEY."
+    ),
+    GEMINI_20_FLASH_PRO(
+        id = "gemini-2.0-flash-pro-exp",
+        label = "Gemini 2.0 Flash Pro",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.FIREBASE_AI,
+        badgeText = "Experimental",
+        description = "Modelo experimental avanzado de alta precisión cinética y gradación cromática adaptativa."
+    ),
+    GEMINI_15_PRO_CINEMATIC(
+        id = "gemini-1.5-pro-cinematic",
+        label = "Gemini 1.5 Pro Cine",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.FIREBASE_AI,
+        badgeText = "Cine Pro",
+        description = "Motor especializado en dirección cinematográfica profunda, viñetas y transiciones de cámara fluidas."
     )
 }
 
@@ -183,7 +216,8 @@ data class GeneratedVideoClip(
     val durationSeconds: Int,
     val resolution: VideoResolution,
     val interactionId: String?,
-    val modelUsed: String = "gemini-4-hydrogen"
+    val modelUsed: String = "gemini-4-hydrogen",
+    val directorSummary: String = ""
 )
 
 sealed interface VideoUiState {
@@ -208,6 +242,46 @@ sealed interface DownloadUiState {
     data class Error(val message: String) : DownloadUiState
 }
 
+sealed interface DeviceDownloadUiState {
+    data object Idle : DeviceDownloadUiState
+    data class Downloading(val progress: Float, val message: String) : DeviceDownloadUiState
+    data class Saved(val result: DeviceDownloadResult) : DeviceDownloadUiState
+    data class Error(val message: String) : DeviceDownloadUiState
+}
+
+enum class CameraMotionPreset(
+    val apiValue: String?,
+    val label: String,
+    val description: String = ""
+) {
+    AUTO(null, "Auto (Gemini)", "Coreografía autónoma guiada por el modelo"),
+    ZOOM_IN("zoom_in", "Zoom In", "Acercamiento progresivo al sujeto"),
+    ORBIT("orbit", "Órbita 3D", "Giro sutil envolvente alrededor del centro"),
+    DOLLY_ZOOM("dolly_zoom", "Dolly Zoom", "Efecto vértigo cinemático"),
+    BREATHING("breathing", "Respiración", "Oscilación suave orgánica"),
+    PAN_RIGHT("pan_right", "Pan Derecha", "Desplazamiento horizontal fluido"),
+    TILT_REVEAL("tilt_reveal", "Tilt Revelado", "Inclinación vertical revelando la escena")
+}
+
+enum class StudioAtmospherePreset(
+    val apiValue: String?,
+    val label: String,
+    val description: String = ""
+) {
+    AUTO(null, "Auto (Gemini)", "Selección automática según la toma"),
+    LIGHT_LEAK("light_leak", "Fuga de Luz", "Destellos solares sutiles"),
+    PULSE_GLOW("pulse_glow", "Brillo Pulsante", "Ondas de luz atmosféricas"),
+    CINEMATIC_BARS("cinematic_bars", "Barras Cine", "Relación anamórfica de cine"),
+    BOKEH_ORB("bokeh_orb", "Bokeh Orbes", "Partículas de luz desenfocadas"),
+    RAIN_STREAKS("rain_streaks", "Lluvia", "Trazos cinemáticos de lluvia"),
+    NEON_SWEEP("neon_sweep", "Barrido Neón", "Efecto ciberpunk luminoso"),
+    FILM_GRAIN("film_grain", "Grano Fílmico", "Textura analógica de 35mm"),
+    TERMINAL_SCAN("terminal_scan", "Scan Terminal", "Líneas de barrido de consola"),
+    DATA_STREAM("data_stream", "Flujo Datos", "Partículas de datos digitales"),
+    OMNI_PULSE("omni_pulse", "Pulso Omni", "Resonancia multimodal de energía"),
+    DUST_PARTICLES("dust_particles", "Polvo Mote", "Partículas suspendidas en el aire")
+}
+
 data class SkillForgeUiState(
     val currentDestination: AppDestination = AppDestination.SKILLS,
     val isDarkMode: Boolean = true,
@@ -224,7 +298,11 @@ data class SkillForgeUiState(
     val durationSeconds: Int = 10,
     val resolution: VideoResolution = VideoResolution.RES_720P,
     val videoModel: VideoGenerationModel = VideoGenerationModel.FIREBASE_AI_MOTION,
+    val selectedCameraMotion: CameraMotionPreset = CameraMotionPreset.AUTO,
+    val selectedAtmosphere: StudioAtmospherePreset = StudioAtmospherePreset.AUTO,
     val motionPrompt: String = SkillCatalog.motionPresets.first(),
+    val isEnhancingPrompt: Boolean = false,
+    val promptEnhanceError: String? = null,
     val videoState: VideoUiState = VideoUiState.Idle,
     val selectedExportFormat: VideoExportFormat = VideoExportFormat.MP4,
     val selectedSaveLocation: VideoSaveLocation = VideoSaveLocation.GALLERY,
@@ -232,7 +310,10 @@ data class SkillForgeUiState(
     val recentClips: List<GeneratedVideoClip> = emptyList(),
     val dcimState: DcimUiState = DcimUiState.NeedsFolderSelection,
     val dcimFilter: DcimFileFilter = DcimFileFilter.ALL,
-    val dcimSearchQuery: String = ""
+    val dcimSearchQuery: String = "",
+    val downloadUrlDraft: String = "",
+    val deviceDownloadState: DeviceDownloadUiState = DeviceDownloadUiState.Idle,
+    val downloadedFiles: List<DeviceDownloadResult> = emptyList()
 ) {
     val filteredSkills: List<GeminiSkillInfo>
         get() {

@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,7 +53,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -63,6 +71,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.data.ClipboardHelper
+import com.example.data.DeviceFileDownloader
+import com.example.data.RoadmapExportResult
+import com.example.data.RoadmapExporter
 import com.example.ui.components.ProSegmentedControl
 import com.example.ui.components.RoadmapEmptyStateCard
 import com.example.ui.components.RoadmapErrorCard
@@ -74,6 +86,7 @@ import com.example.viewmodel.AiProvider
 import com.example.viewmodel.RoadmapLevel
 import com.example.viewmodel.SkillUiState
 import com.example.viewmodel.SkillViewModel
+import kotlinx.coroutines.launch
 
 @Composable
 fun SkillExplorerScreen(
@@ -82,9 +95,39 @@ fun SkillExplorerScreen(
     onCopiedMessage: (String) -> Unit = {}
 ) {
     val state by skillViewModel.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val clipboardManager = LocalClipboardManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val copiedMessage = stringResource(R.string.roadmap_copied_message)
+    var isExporting by remember { mutableStateOf(false) }
+    var lastExportResult by remember(state.uiState) { mutableStateOf<RoadmapExportResult?>(null) }
+
+    val saveRoadmapSafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { destinationUri ->
+        val successState = state.uiState as? SkillUiState.Success ?: return@rememberLauncherForActivityResult
+        if (destinationUri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            isExporting = true
+            runCatching {
+                RoadmapExporter.exportToUri(
+                    context = context,
+                    destinationUri = destinationUri,
+                    topic = state.prompt,
+                    level = state.level,
+                    markdown = successState.responseText,
+                    modelUsed = successState.modelUsed
+                )
+            }.onSuccess { result ->
+                lastExportResult = result
+                onCopiedMessage("Ruta guardada: ${result.fileName}")
+            }.onFailure { err ->
+                onCopiedMessage(err.localizedMessage ?: "No se pudo guardar la ruta en la carpeta elegida.")
+            }
+            isExporting = false
+        }
+    }
 
     val isGenerating = state.uiState is SkillUiState.Loading || state.uiState is SkillUiState.Streaming
 
@@ -117,6 +160,14 @@ fun SkillExplorerScreen(
                         keyboardController?.hide()
                         skillViewModel.generateRoadmap(suggested)
                     },
+                    onPasteTopicClick = {
+                        val pasted = ClipboardHelper.readText(context)?.trim()
+                        if (!pasted.isNullOrBlank()) {
+                            skillViewModel.onPromptChanged(pasted)
+                        } else {
+                            onCopiedMessage("No hay texto disponible en el portapapeles.")
+                        }
+                    },
                     onGenerateClick = {
                         keyboardController?.hide()
                         skillViewModel.generateRoadmap()
@@ -141,10 +192,107 @@ fun SkillExplorerScreen(
                             roadmapMarkdown = uiState.responseText,
                             modelUsed = uiState.modelUsed,
                             onCopy = {
-                                clipboardManager.setText(AnnotatedString(uiState.responseText))
-                                onCopiedMessage(copiedMessage)
+                                val copied = ClipboardHelper.copyText(
+                                    context = context,
+                                    label = "Ruta Educativa SkillForge",
+                                    text = uiState.responseText
+                                ) || runCatching {
+                                    clipboardManager.setText(AnnotatedString(uiState.responseText))
+                                    true
+                                }.getOrDefault(false)
+                                onCopiedMessage(
+                                    if (copied) copiedMessage else "No se pudo copiar la ruta al portapapeles."
+                                )
                             },
-                            onReset = skillViewModel::clearRoadmap
+                            onReset = skillViewModel::clearRoadmap,
+                            isExporting = isExporting,
+                            lastExportResult = lastExportResult,
+                            onExportToDownloads = {
+                                coroutineScope.launch {
+                                    isExporting = true
+                                    runCatching {
+                                        RoadmapExporter.exportToDownloads(
+                                            context = context,
+                                            topic = state.prompt,
+                                            level = state.level,
+                                            markdown = uiState.responseText,
+                                            modelUsed = uiState.modelUsed
+                                        )
+                                    }.onSuccess { result ->
+                                        lastExportResult = result
+                                        onCopiedMessage("Ruta exportada a ${result.savedLocationLabel}/${result.fileName}")
+                                    }.onFailure { err ->
+                                        onCopiedMessage(err.localizedMessage ?: "No se pudo exportar la ruta a Descargas.")
+                                    }
+                                    isExporting = false
+                                }
+                            },
+                            onExportToCustomFolder = {
+                                val suggestedName = RoadmapExporter.buildSuggestedFileName(
+                                    topic = state.prompt,
+                                    level = state.level
+                                )
+                                runCatching {
+                                    saveRoadmapSafLauncher.launch(suggestedName)
+                                }.onFailure {
+                                    onCopiedMessage("No se pudo abrir el selector de carpetas.")
+                                }
+                            },
+                            onShareRoadmap = {
+                                coroutineScope.launch {
+                                    val prepared = runCatching {
+                                        RoadmapExporter.prepareShareFileUri(
+                                            context = context,
+                                            topic = state.prompt,
+                                            level = state.level,
+                                            markdown = uiState.responseText,
+                                            modelUsed = uiState.modelUsed
+                                        )
+                                    }.getOrNull()
+                                    val shared = RoadmapExporter.launchShareChooser(
+                                        context = context,
+                                        topic = state.prompt,
+                                        level = state.level,
+                                        markdown = uiState.responseText,
+                                        modelUsed = uiState.modelUsed,
+                                        fileName = prepared?.first ?: RoadmapExporter.buildSuggestedFileName(state.prompt, state.level),
+                                        shareUri = prepared?.second
+                                    )
+                                    if (!shared) {
+                                        onCopiedMessage("No se encontró una aplicación para compartir la ruta.")
+                                    }
+                                }
+                            },
+                            onOpenExportedFile = { exported ->
+                                if (!DeviceFileDownloader.openFile(context, exported.mediaUri, "text/markdown") &&
+                                    !DeviceFileDownloader.openFile(context, exported.shareUri, "text/plain")
+                                ) {
+                                    onCopiedMessage("Archivo guardado en ${exported.savedLocationLabel}/${exported.fileName}.")
+                                }
+                            },
+                            onOpenDownloadsFolder = {
+                                if (!DeviceFileDownloader.openSystemDownloadsFolder(context)) {
+                                    onCopiedMessage("Rutas exportadas en Descargas/SkillForge del dispositivo.")
+                                }
+                            },
+                            onCopyExportedPath = { exported ->
+                                val pathSummary = "${exported.savedLocationLabel}/${exported.fileName} (${exported.mediaUri})"
+                                val copied = ClipboardHelper.copyText(
+                                    context = context,
+                                    label = "Ruta de archivo SkillForge",
+                                    text = pathSummary
+                                ) || runCatching {
+                                    clipboardManager.setText(AnnotatedString(pathSummary))
+                                    true
+                                }.getOrDefault(false)
+                                onCopiedMessage(
+                                    if (copied) {
+                                        "Ruta copiada al portapapeles: ${exported.savedLocationLabel}/${exported.fileName}"
+                                    } else {
+                                        "No se pudo copiar la ruta del archivo al portapapeles."
+                                    }
+                                )
+                            }
                         )
                         is SkillUiState.Error -> RoadmapErrorCard(
                             message = uiState.message,
@@ -172,6 +320,7 @@ private fun SkillTopicInputCard(
     onLevelSelected: (RoadmapLevel) -> Unit,
     onProviderSelected: (AiProvider) -> Unit,
     onQuickTopicSelected: (String) -> Unit,
+    onPasteTopicClick: () -> Unit,
     onGenerateClick: () -> Unit
 ) {
     Card(
@@ -204,7 +353,7 @@ private fun SkillTopicInputCard(
                     )
                 },
                 trailingIcon = {
-                    AnimatedVisibility(visible = topic.isNotEmpty() && !isGenerating) {
+                    if (topic.isNotEmpty() && !isGenerating) {
                         IconButton(
                             onClick = { onTopicChange("") },
                             modifier = Modifier
@@ -214,6 +363,18 @@ private fun SkillTopicInputCard(
                             Icon(
                                 imageVector = Icons.Rounded.Clear,
                                 contentDescription = stringResource(R.string.roadmap_clear_topic)
+                            )
+                        }
+                    } else if (!isGenerating) {
+                        IconButton(
+                            onClick = onPasteTopicClick,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("paste_topic_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = "Pegar tema desde portapapeles"
                             )
                         }
                     }

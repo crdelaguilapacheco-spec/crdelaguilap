@@ -72,7 +72,23 @@
     <string name="roadmap_success_badge">Ruta generada</string>
     <string name="roadmap_copy_cta">Copiar ruta</string>
     <string name="roadmap_copied_message">Ruta educativa copiada al portapapeles</string>
+    <string name="roadmap_export_downloads_cta">Guardar .md</string>
+    <string name="roadmap_export_saf_cta">Carpeta…</string>
+    <string name="roadmap_share_cta">Compartir</string>
+    <string name="roadmap_open_cta">Abrir</string>
+    <string name="roadmap_downloads_cta">Descargas</string>
     <string name="roadmap_new_topic_cta">Nueva consulta</string>
     <string name="roadmap_empty_title">Tu ruta aparecerá aquí</string>
     <string name="roadmap_empty_subtitle">Escribe una habilidad arriba o elige un tema sugerido para recibir módulos semanales, ejercicios prácticos y recursos clave.</string>
+    <string name="share_sheet_title">Compartir animación</string>
+    <string name="share_sheet_subtitle">Envía tu secuencia animada por WhatsApp, Telegram, correo o guárdala</string>
+    <string name="share_sheet_quick_share">Compartir con aplicaciones</string>
+    <string name="share_sheet_copy_path">Copiar ruta del archivo</string>
+    <string name="share_sheet_dismiss">Cerrar</string>
+    <string name="camera_motion_label">Movimiento de cámara</string>
+    <string name="atmosphere_label">Atmósfera y estilo</string>
+    <string name="cancel_generation">Cancelar render</string>
+    <string name="share_search_result_cta">Compartir resultado</string>
+    <string name="copy_search_result_cta">Copiar texto</string>
+    <string name="share_video_direct_cta">Enviar video a otra app</string>
 </resources>

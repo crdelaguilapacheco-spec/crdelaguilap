@@ -2,17 +2,20 @@ package com.example.data
 
 import android.util.Log
 import com.example.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -20,6 +23,12 @@ import java.util.concurrent.TimeUnit
 private const val TAG = "OpenRouterRepo"
 private const val OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 private const val DEFAULT_OPENROUTER_MODEL = "openrouter/auto"
+private const val MIN_USEFUL_PARTIAL_CHARS = 80
+
+class OpenRouterTransientNetworkException(
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 interface OpenRouterDataSource {
     fun isConfigured(): Boolean
@@ -33,6 +42,8 @@ class OpenRouterRepository : OpenRouterDataSource {
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
             .connectTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
@@ -55,9 +66,36 @@ class OpenRouterRepository : OpenRouterDataSource {
             )
         }
 
+        try {
+            return@withContext executeChatRequest(
+                apiKey = apiKey,
+                prompt = prompt,
+                stream = true,
+                onPartialText = onPartialText
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: OpenRouterTransientNetworkException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "OpenRouter SSE failed (${e.message}); retrying non-streaming request", e)
+            return@withContext executeChatRequest(
+                apiKey = apiKey,
+                prompt = prompt,
+                stream = false,
+                onPartialText = onPartialText
+            )
+        }
+    }
+
+    private suspend fun executeChatRequest(
+        apiKey: String,
+        prompt: String,
+        stream: Boolean,
+        onPartialText: (String) -> Unit
+    ): Pair<String, String> {
         val payload = JSONObject().apply {
             put("model", DEFAULT_OPENROUTER_MODEL)
-            put("stream", true)
+            put("stream", stream)
             put(
                 "messages",
                 JSONArray().apply {
@@ -75,10 +113,14 @@ class OpenRouterRepository : OpenRouterDataSource {
             .url(OPENROUTER_ENDPOINT)
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
+            .addHeader("Connection", "close")
             .addHeader("HTTP-Referer", "https://skillforge.app")
             .addHeader("X-Title", "SkillForge")
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
+
+        val buffer = StringBuilder()
+        var resolvedModel = DEFAULT_OPENROUTER_MODEL
 
         try {
             client.newCall(request).execute().use { response ->
@@ -96,14 +138,35 @@ class OpenRouterRepository : OpenRouterDataSource {
                         429 -> "Límite de tasa alcanzado en OpenRouter (429)"
                         else -> "Error de OpenRouter (${response.code})"
                     }
-                    throw IllegalStateException("$prefix: $detail")
+                    val message = "$prefix: $detail"
+                    if (response.code == 429 || response.code >= 500) {
+                        throw OpenRouterTransientNetworkException(message)
+                    }
+                    throw IllegalStateException(message)
                 }
 
                 val body = response.body
-                    ?: throw IllegalStateException("OpenRouter devolvió una respuesta vacía.")
+                    ?: throw OpenRouterTransientNetworkException("OpenRouter devolvió una respuesta vacía.")
 
-                val buffer = StringBuilder()
-                var resolvedModel = DEFAULT_OPENROUTER_MODEL
+                if (!stream) {
+                    val rawJson = body.string()
+                    val json = JSONObject(rawJson)
+                    val modelName = json.optString("model")
+                    if (modelName.isNotBlank()) {
+                        resolvedModel = modelName
+                    }
+                    val content = json.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        .orEmpty()
+                        .trim()
+                    if (content.isBlank()) {
+                        throw OpenRouterTransientNetworkException("OpenRouter devolvió una respuesta vacía.")
+                    }
+                    onPartialText(content)
+                    return content to resolvedModel
+                }
 
                 body.charStream().buffered().use { reader ->
                     var line = reader.readLine()
@@ -155,16 +218,47 @@ class OpenRouterRepository : OpenRouterDataSource {
 
                 val finalText = buffer.toString().trim()
                 if (finalText.isBlank()) {
-                    throw IllegalStateException("OpenRouter devolvió una respuesta vacía.")
+                    throw OpenRouterTransientNetworkException("OpenRouter devolvió una respuesta vacía.")
                 }
-                finalText to resolvedModel
+                return finalText to resolvedModel
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: UnknownHostException) {
-            throw IllegalStateException("Sin conexión a internet para conectar con OpenRouter.", e)
+            throw OpenRouterTransientNetworkException(
+                "Sin conexión a internet para conectar con OpenRouter.",
+                e
+            )
         } catch (e: SocketTimeoutException) {
-            throw IllegalStateException("Tiempo de espera agotado al consultar OpenRouter.", e)
+            val partial = buffer.toString().trim()
+            if (partial.length >= MIN_USEFUL_PARTIAL_CHARS) {
+                Log.w(TAG, "Returning partial OpenRouter response (${partial.length} chars) after timeout", e)
+                return partial to resolvedModel
+            }
+            throw OpenRouterTransientNetworkException(
+                "Tiempo de espera agotado al consultar OpenRouter.",
+                e
+            )
+        } catch (e: SocketException) {
+            val partial = buffer.toString().trim()
+            if (partial.length >= MIN_USEFUL_PARTIAL_CHARS) {
+                Log.w(TAG, "Returning partial OpenRouter response (${partial.length} chars) after socket abort", e)
+                return partial to resolvedModel
+            }
+            throw OpenRouterTransientNetworkException(
+                "Conexión interrumpida con OpenRouter: ${e.localizedMessage}",
+                e
+            )
         } catch (e: IOException) {
-            throw IllegalStateException("Error de red al consultar OpenRouter: ${e.localizedMessage}", e)
+            val partial = buffer.toString().trim()
+            if (partial.length >= MIN_USEFUL_PARTIAL_CHARS) {
+                Log.w(TAG, "Returning partial OpenRouter response (${partial.length} chars) after IO error", e)
+                return partial to resolvedModel
+            }
+            throw OpenRouterTransientNetworkException(
+                "Error de red al consultar OpenRouter: ${e.localizedMessage}",
+                e
+            )
         }
     }
 }

@@ -6,12 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -61,16 +57,18 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -81,6 +79,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
 import com.example.model.AppDestination
 import com.example.model.SkillForgeUiState
+import com.example.ui.components.rememberSafeTextToolbar
 import com.example.ui.screens.DcimBrowserScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SkillExplorerScreen
@@ -130,7 +129,9 @@ fun SkillForgeApp(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
+    val safeTextToolbar = rememberSafeTextToolbar()
 
+    CompositionLocalProvider(LocalTextToolbar provides safeTextToolbar) {
     if (uiState.currentDestination != AppDestination.SKILLS) {
         BackHandler {
             viewModel.onNavigateBack()
@@ -147,36 +148,41 @@ fun SkillForgeApp(
 
     val primaryAura = MaterialTheme.colorScheme.primary
     val secondaryAura = MaterialTheme.colorScheme.secondary
+    val isDark = uiState.isDarkMode
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .drawBehind {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primaryAura.copy(alpha = if (uiState.isDarkMode) 0.11f else 0.06f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.85f, size.height * 0.06f),
-                        radius = size.width * 0.78f
+            .drawWithCache {
+                val topBrush = Brush.radialGradient(
+                    colors = listOf(
+                        primaryAura.copy(alpha = if (isDark) 0.11f else 0.06f),
+                        Color.Transparent
                     ),
-                    radius = size.width * 0.78f,
-                    center = Offset(size.width * 0.85f, size.height * 0.06f)
+                    center = Offset(size.width * 0.85f, size.height * 0.06f),
+                    radius = (size.width * 0.78f).coerceAtLeast(1f)
                 )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            secondaryAura.copy(alpha = if (uiState.isDarkMode) 0.07f else 0.04f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.12f, size.height * 0.22f),
-                        radius = size.width * 0.65f
+                val sideBrush = Brush.radialGradient(
+                    colors = listOf(
+                        secondaryAura.copy(alpha = if (isDark) 0.07f else 0.04f),
+                        Color.Transparent
                     ),
-                    radius = size.width * 0.65f,
-                    center = Offset(size.width * 0.12f, size.height * 0.22f)
+                    center = Offset(size.width * 0.12f, size.height * 0.22f),
+                    radius = (size.width * 0.65f).coerceAtLeast(1f)
                 )
+                onDrawBehind {
+                    drawCircle(
+                        brush = topBrush,
+                        radius = size.width * 0.78f,
+                        center = Offset(size.width * 0.85f, size.height * 0.06f)
+                    )
+                    drawCircle(
+                        brush = sideBrush,
+                        radius = size.width * 0.65f,
+                        center = Offset(size.width * 0.12f, size.height * 0.22f)
+                    )
+                }
             }
     ) {
         val useRail = maxWidth >= 600.dp
@@ -542,12 +548,9 @@ fun SkillForgeApp(
                     }
                 }
 
-                AnimatedContent(
+                Crossfade(
                     targetState = uiState.currentDestination,
-                    transitionSpec = {
-                        (fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 28 })
-                            .togetherWith(fadeOut(tween(140)))
-                    },
+                    animationSpec = tween(140),
                     label = "destination_transition",
                     modifier = Modifier.weight(1f)
                 ) { destination ->
@@ -598,6 +601,10 @@ fun SkillForgeApp(
                                 resolution = uiState.resolution,
                                 selectedVideoModel = uiState.videoModel,
                                 motionPrompt = uiState.motionPrompt,
+                                selectedCameraMotion = uiState.selectedCameraMotion,
+                                selectedAtmosphere = uiState.selectedAtmosphere,
+                                isEnhancingPrompt = uiState.isEnhancingPrompt,
+                                promptEnhanceError = uiState.promptEnhanceError,
                                 videoState = uiState.videoState,
                                 selectedExportFormat = uiState.selectedExportFormat,
                                 selectedSaveLocation = uiState.selectedSaveLocation,
@@ -613,12 +620,17 @@ fun SkillForgeApp(
                                 onDurationSecondsChanged = viewModel::onDurationSecondsChanged,
                                 onResolutionSelected = viewModel::onResolutionSelected,
                                 onVideoModelSelected = viewModel::onVideoModelSelected,
+                                onCameraMotionSelected = viewModel::onCameraMotionSelected,
+                                onAtmosphereSelected = viewModel::onAtmosphereSelected,
                                 onPromptChange = viewModel::onMotionPromptChanged,
+                                onClearPrompt = viewModel::clearMotionPrompt,
+                                onEnhancePromptWithAi = viewModel::enhanceMotionPromptWithAi,
                                 onSelectSkillDemoPreset = viewModel::onSelectSkillDemoPreset,
                                 onUseSkillDemoCard = {
                                     viewModel.onGenerateSkillGraphicCard(uiState.selectedSkill)
                                 },
                                 onGenerateVideo = viewModel::generateVideo,
+                                onCancelVideoGeneration = viewModel::cancelVideoGeneration,
                                 onSelectClip = viewModel::onSelectClip,
                                 onExportFormatSelected = viewModel::onExportFormatSelected,
                                 onSaveLocationSelected = viewModel::onSaveLocationSelected,
@@ -637,6 +649,12 @@ fun SkillForgeApp(
                                 filteredFiles = uiState.filteredDcimFiles,
                                 activeFilter = uiState.dcimFilter,
                                 searchQuery = uiState.dcimSearchQuery,
+                                downloadUrlDraft = uiState.downloadUrlDraft,
+                                deviceDownloadState = uiState.deviceDownloadState,
+                                downloadedFiles = uiState.downloadedFiles,
+                                onDownloadUrlChange = viewModel::onDownloadUrlChanged,
+                                onDownloadFromUrl = viewModel::downloadFileFromUrlToDevice,
+                                onSaveItemToDownloads = viewModel::saveVaultItemToDownloads,
                                 onFolderSelected = viewModel::onDcimFolderSelected,
                                 onMediaPicked = viewModel::onMobileMediaPicked,
                                 onRefresh = viewModel::refreshDcimFolder,
@@ -665,5 +683,6 @@ fun SkillForgeApp(
                 }
             }
         }
+    }
     }
 }

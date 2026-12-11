@@ -80,7 +80,11 @@ class SearchGroundingRepository : SkillSearchDataSource {
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is java.io.IOException) {
+            return true
+        }
+        val cause = e.cause
+        if (cause is java.io.IOException) {
             return true
         }
         if (e is ServerException) {
@@ -89,9 +93,12 @@ class SearchGroundingRepository : SkillSearchDataSource {
                 return false
             }
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                "connection abort" in message ||
+                "socket" in message ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
-        return false
+        val msg = e.message.orEmpty().lowercase()
+        return "connection abort" in msg || "software caused" in msg || "timeout" in msg
     }
 
     private suspend fun <T> runWithFallback(
@@ -126,12 +133,17 @@ class SearchGroundingRepository : SkillSearchDataSource {
                 val accumulatedText = StringBuilder()
                 val searchQueries = linkedSetOf<String>()
                 val sourcesMap = linkedMapOf<String, GroundedSource>()
+                var lastEmitMs = 0L
 
                 model.generateContentStream(query).collect { chunk ->
                     val delta = chunk.text
                     if (!delta.isNullOrEmpty()) {
                         accumulatedText.append(delta)
-                        onPartialText(accumulatedText.toString())
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 100L || lastEmitMs == 0L) {
+                            lastEmitMs = now
+                            onPartialText(accumulatedText.toString())
+                        }
                     }
                     val metadata = chunk.candidates.firstOrNull()?.groundingMetadata
                     if (metadata != null) {

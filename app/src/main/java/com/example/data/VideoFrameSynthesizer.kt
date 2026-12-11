@@ -182,16 +182,29 @@ object VideoFrameSynthesizer {
         val frameDurationUs = 1_000_000L / VIDEO_FPS
         val bufferInfo = MediaCodec.BufferInfo()
 
+        val encodeContext = currentCoroutineContext()
+
         fun drainEncoder(endOfStream: Boolean) {
             if (endOfStream) {
-                codec.signalEndOfInputStream()
+                runCatching { codec.signalEndOfInputStream() }
             }
             val timeoutUs = if (endOfStream) 10_000L else 0L
+            var eosTryAgainCount = 0
+            var nonEosIterations = 0
+            val maxEosTryAgain = 250 // ~2.5s max wait if software MediaCodec stalls on EOS
+            val maxNonEosIterations = 64
+
             while (true) {
+                encodeContext.ensureActive()
                 val outputBufferId = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
                 when {
                     outputBufferId == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         if (!endOfStream) break
+                        eosTryAgainCount++
+                        if (eosTryAgainCount >= maxEosTryAgain) {
+                            Log.w(TAG, "EOS drain timed out after $eosTryAgainCount tries; finalizing MP4.")
+                            break
+                        }
                     }
                     outputBufferId == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!muxerStarted) {
@@ -202,6 +215,7 @@ object VideoFrameSynthesizer {
                         }
                     }
                     outputBufferId >= 0 -> {
+                        eosTryAgainCount = 0
                         val encodedData = codec.getOutputBuffer(outputBufferId)
                             ?: throw IllegalStateException("Buffer de salida nulo en MediaCodec.")
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
@@ -217,6 +231,10 @@ object VideoFrameSynthesizer {
                         codec.releaseOutputBuffer(outputBufferId, false)
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             break
+                        }
+                        if (!endOfStream) {
+                            nonEosIterations++
+                            if (nonEosIterations >= maxNonEosIterations) break
                         }
                     }
                 }
@@ -376,8 +394,8 @@ object VideoFrameSynthesizer {
             if (ownsWorkingBitmap && !workingBitmap.isRecycled) {
                 workingBitmap.recycle()
             }
-            if (ownsTargetBitmap && workingTargetBitmap != null && !workingTargetBitmap.isRecycled) {
-                workingTargetBitmap.recycle()
+            if (ownsTargetBitmap) {
+                workingTargetBitmap?.let { if (!it.isRecycled) it.recycle() }
             }
         }
     }

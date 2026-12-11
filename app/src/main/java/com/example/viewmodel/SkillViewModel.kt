@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.OpenRouterDataSource
 import com.example.data.OpenRouterRepository
+import com.example.data.OpenRouterTransientNetworkException
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 
 private const val TAG = "SkillViewModel"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
@@ -43,7 +45,10 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "quota",
     "rate limit",
     "too many requests",
-    "deadline exceeded"
+    "deadline exceeded",
+    "connection abort",
+    "software caused",
+    "socket"
 )
 
 enum class RoadmapLevel(val label: String, val promptDescriptor: String) {
@@ -73,11 +78,17 @@ data class SkillState(
     val uiState: SkillUiState = SkillUiState.Idle
 )
 
-class SkillViewModel(
-    application: Application
+class SkillViewModel internal constructor(
+    application: Application,
+    private val openRouterRepository: OpenRouterDataSource,
+    private val firebaseFallbackOverride: (suspend (String, (String) -> Unit) -> Pair<String, String>)? = null
 ) : AndroidViewModel(application) {
 
-    private val openRouterRepository: OpenRouterDataSource = OpenRouterRepository()
+    constructor(application: Application) : this(
+        application = application,
+        openRouterRepository = OpenRouterRepository(),
+        firebaseFallbackOverride = null
+    )
 
     private val _state = MutableStateFlow(
         SkillState(
@@ -133,18 +144,23 @@ class SkillViewModel(
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException ||
+            e is QuotaExceededException ||
+            e is OpenRouterTransientNetworkException ||
+            e is IOException ||
+            e.cause is IOException
+        ) {
             return true
         }
+        val msg = e.message.orEmpty().lowercase()
         if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) {
                 return false
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in msg }
         }
-        return false
+        return TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in msg }
     }
 
     private suspend fun <T> runWithFallback(
@@ -212,35 +228,74 @@ class SkillViewModel(
         launchStreamingInference(activePrompt)
     }
 
+    private suspend fun generateViaFirebaseAi(
+        fullPrompt: String,
+        onPartial: (String) -> Unit
+    ): Pair<String, String> {
+        firebaseFallbackOverride?.let { override ->
+            return override(fullPrompt, onPartial)
+        }
+        var usedModel = "gemini-4-hydrogen"
+        val fullText = runWithFallback { model, modelName ->
+            usedModel = modelName
+            val buffer = StringBuilder()
+            model.generateContentStream(fullPrompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                    onPartial(buffer.toString())
+                }
+            }
+            buffer.toString().trim()
+        }
+        return fullText to usedModel
+    }
+
     private fun launchStreamingInference(fullPrompt: String) {
         generationJob?.cancel()
         val chosenProvider = _state.value.provider
         generationJob = viewModelScope.launch {
             try {
                 var usedModelName = "gemini-4-hydrogen"
-                val fullText = if (chosenProvider == AiProvider.OPENROUTER) {
-                    val (text, model) = openRouterRepository.generateRoadmapStream(fullPrompt) { partial ->
+                var lastEmitMs = 0L
+                fun emitStreamingThrottled(text: String) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs >= 100L || lastEmitMs == 0L) {
+                        lastEmitMs = now
                         _state.update { st ->
-                            st.copy(uiState = SkillUiState.Streaming(partial))
+                            st.copy(uiState = SkillUiState.Streaming(text))
                         }
                     }
-                    usedModelName = model
-                    text
+                }
+
+                val fullText = if (chosenProvider == AiProvider.OPENROUTER) {
+                    try {
+                        val (text, model) = openRouterRepository.generateRoadmapStream(fullPrompt) { partial ->
+                            emitStreamingThrottled(partial)
+                        }
+                        usedModelName = model
+                        text
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!isTransientAiFailure(e)) {
+                            throw e
+                        }
+                        currentCoroutineContext().ensureActive()
+                        Log.w(TAG, "OpenRouter transient failure (${e.message}); falling back to Firebase AI", e)
+                        _state.update { st -> st.copy(uiState = SkillUiState.Loading) }
+                        val (fallbackText, fallbackModelName) = generateViaFirebaseAi(fullPrompt) { partial ->
+                            emitStreamingThrottled(partial)
+                        }
+                        usedModelName = fallbackModelName
+                        fallbackText
+                    }
                 } else {
-                    runWithFallback { model, modelName ->
-                        usedModelName = modelName
-                        val buffer = StringBuilder()
-                        model.generateContentStream(fullPrompt).collect { chunk ->
-                            val delta = chunk.text
-                            if (!delta.isNullOrEmpty()) {
-                                buffer.append(delta)
-                                _state.update { st ->
-                                    st.copy(uiState = SkillUiState.Streaming(buffer.toString()))
-                                }
-                            }
-                        }
-                        buffer.toString().trim()
+                    val (text, modelName) = generateViaFirebaseAi(fullPrompt) { partial ->
+                        emitStreamingThrottled(partial)
                     }
+                    usedModelName = modelName
+                    text
                 }
 
                 if (fullText.isNotBlank()) {

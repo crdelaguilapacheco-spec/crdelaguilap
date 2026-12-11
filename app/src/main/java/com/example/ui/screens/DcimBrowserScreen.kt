@@ -1,10 +1,14 @@
 package com.example.ui.screens
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -31,6 +35,8 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesomeMotion
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -53,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,14 +73,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.ClipboardHelper
 import com.example.data.DcimFileItem
+import com.example.data.DeviceDownloadResult
+import com.example.data.DeviceFileDownloader
+import com.example.data.StudioSampleGallery
 import com.example.data.buildDefaultDcimInitialUri
 import com.example.model.DcimFileFilter
 import com.example.model.DcimUiState
+import com.example.model.DeviceDownloadUiState
 import com.example.ui.components.DcimFileRowCard
 import com.example.ui.components.DcimOnboardingCard
 import com.example.ui.components.DcimSummaryHeaderCard
+import com.example.ui.components.DeviceFileDownloaderCard
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.launch
 
 @Composable
 fun DcimBrowserScreen(
@@ -81,6 +95,12 @@ fun DcimBrowserScreen(
     filteredFiles: List<DcimFileItem>,
     activeFilter: DcimFileFilter,
     searchQuery: String,
+    downloadUrlDraft: String = "",
+    deviceDownloadState: DeviceDownloadUiState = DeviceDownloadUiState.Idle,
+    downloadedFiles: List<DeviceDownloadResult> = emptyList(),
+    onDownloadUrlChange: (String) -> Unit = {},
+    onDownloadFromUrl: () -> Unit = {},
+    onSaveItemToDownloads: (DcimFileItem) -> Unit = {},
     onFolderSelected: (Uri?) -> Unit,
     onMediaPicked: (List<Uri>) -> Unit,
     onRefresh: () -> Unit,
@@ -91,7 +111,31 @@ fun DcimBrowserScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var previewItem by remember { mutableStateOf<DcimFileItem?>(null) }
+    var pendingSaveFile by remember { mutableStateOf<DeviceDownloadResult?>(null) }
+
+    val saveDownloadedAsLauncher = rememberLauncherForActivityResult(
+        contract = CreateDownloadDocumentContract()
+    ) { destUri ->
+        val target = pendingSaveFile
+        pendingSaveFile = null
+        if (destUri != null && target != null) {
+            coroutineScope.launch {
+                runCatching {
+                    DeviceFileDownloader.copyUriToUri(
+                        context = context,
+                        sourceUri = target.shareUri,
+                        destinationUri = destUri
+                    )
+                }.onSuccess {
+                    onShowMessage("Archivo guardado en la carpeta elegida: ${target.fileName}")
+                }.onFailure { err ->
+                    onShowMessage(err.localizedMessage ?: "No se pudo guardar ${target.fileName} en la carpeta elegida.")
+                }
+            }
+        }
+    }
 
     val openFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -210,13 +254,69 @@ fun DcimBrowserScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            item {
+                DeviceFileDownloaderCard(
+                    urlDraft = downloadUrlDraft,
+                    downloadState = deviceDownloadState,
+                    downloadedFiles = downloadedFiles,
+                    onUrlChange = onDownloadUrlChange,
+                    onDownloadClick = onDownloadFromUrl,
+                    onOpenDownloadsFolder = {
+                        if (!DeviceFileDownloader.openSystemDownloadsFolder(context)) {
+                            onShowMessage("Los archivos se guardan en Descargas/SkillForge del dispositivo.")
+                        }
+                    },
+                    onOpenFile = { downloaded ->
+                        if (!DeviceFileDownloader.openFile(context, downloaded.savedMediaUri, downloaded.mimeType) &&
+                            !DeviceFileDownloader.openFile(context, downloaded.shareUri, downloaded.mimeType)
+                        ) {
+                            onShowMessage("No se encontró una app compatible para abrir ${downloaded.fileName}.")
+                        }
+                    },
+                    onShareFile = { downloaded ->
+                        if (!DeviceFileDownloader.shareFile(context, downloaded.shareUri, downloaded.mimeType, downloaded.fileName)) {
+                            onShowMessage("No se pudo abrir el menú de compartir para ${downloaded.fileName}.")
+                        }
+                    },
+                    onAnimateImage = { downloaded ->
+                        onAnimateImage(downloaded.shareUri)
+                    },
+                    onSaveToFolder = { downloaded ->
+                        pendingSaveFile = downloaded
+                        runCatching {
+                            saveDownloadedAsLauncher.launch(downloaded.fileName to downloaded.mimeType)
+                        }.onFailure {
+                            pendingSaveFile = null
+                            onShowMessage("No se pudo abrir el selector de carpetas en este dispositivo.")
+                        }
+                    },
+                    onShowMessage = onShowMessage
+                )
+            }
+
             when (dcimState) {
                 is DcimUiState.NeedsFolderSelection -> {
                     item {
                         DcimOnboardingCard(
                             onPickFromGallery = launchMobileGalleryPicker,
                             onPickDeviceFiles = launchDeviceFilesPicker,
-                            onSelectDcim = launchDcimPicker
+                            onSelectDcim = launchDcimPicker,
+                            onSeedEmulatorSamples = {
+                                coroutineScope.launch {
+                                    runCatching {
+                                        StudioSampleGallery.seedSamplesToDeviceGallery(context)
+                                    }.onSuccess { seededUris ->
+                                        if (seededUris.isNotEmpty()) {
+                                            onMediaPicked(seededUris)
+                                            onShowMessage("4 fotos HD guardadas en Pictures/SkillForge del emulador.")
+                                        } else {
+                                            onShowMessage("No se pudieron guardar las muestras en la galería.")
+                                        }
+                                    }.onFailure { err ->
+                                        onShowMessage(err.localizedMessage ?: "Error al poblar la galería del emulador.")
+                                    }
+                                }
+                            }
                         )
                     }
                 }
@@ -414,6 +514,7 @@ fun DcimBrowserScreen(
                                     }
                                 },
                                 onOpenExternal = { openExternalFile(item) },
+                                onSaveToDownloads = { onSaveItemToDownloads(item) },
                                 onAnimate = { onAnimateImage(item.uri) }
                             )
                         }
@@ -463,12 +564,15 @@ fun DcimBrowserScreen(
                         }
                     }
 
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
+                    val previewRequest = remember(activePreview.uri, context) {
+                        ImageRequest.Builder(context)
                             .data(activePreview.uri)
                             .size(1200)
                             .crossfade(true)
-                            .build(),
+                            .build()
+                    }
+                    AsyncImage(
+                        model = previewRequest,
                         contentDescription = activePreview.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -478,12 +582,42 @@ fun DcimBrowserScreen(
                             .background(MaterialTheme.colorScheme.surfaceContainerLow)
                     )
 
-                    Text(
-                        text = "${activePreview.relativeFolder} • ${Formatter.formatShortFileSize(context, activePreview.sizeBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "${activePreview.relativeFolder} • ${Formatter.formatShortFileSize(context, activePreview.sizeBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                val pathText = "${activePreview.relativeFolder}/${activePreview.name} (${activePreview.uri})"
+                                val copied = ClipboardHelper.copyText(
+                                    context = context,
+                                    label = "Ruta archivo DCIM",
+                                    text = pathText
+                                )
+                                onShowMessage(
+                                    if (copied) "Ruta copiada: ${activePreview.relativeFolder}/${activePreview.name}"
+                                    else "No se pudo copiar la ruta al portapapeles."
+                                )
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("copy_dcim_item_path_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copiar ruta de ${activePreview.name}",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -503,6 +637,25 @@ fun DcimBrowserScreen(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Abrir")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val target = activePreview
+                                previewItem = null
+                                onSaveItemToDownloads(target)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Guardar")
                         }
                         Button(
                             onClick = {
@@ -531,5 +684,31 @@ fun DcimBrowserScreen(
                 }
             }
         }
+    }
+}
+
+private class CreateDownloadDocumentContract : ActivityResultContract<Pair<String, String>, Uri?>() {
+    override fun createIntent(context: Context, input: Pair<String, String>): Intent {
+        val (fileName, mimeType) = input
+        return Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeType.ifBlank { "*/*" }
+            putExtra(Intent.EXTRA_TITLE, fileName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val downloadsUri = runCatching {
+                    DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        "primary:Download"
+                    )
+                }.getOrNull()
+                if (downloadsUri != null) {
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, downloadsUri)
+                }
+            }
+        }
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? {
+        return if (resultCode == android.app.Activity.RESULT_OK) intent?.data else null
     }
 }

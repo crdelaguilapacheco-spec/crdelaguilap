@@ -6,9 +6,6 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -61,8 +58,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.data.StudioSampleGallery
+import com.example.data.StudioSamplePhoto
+import com.example.model.CameraMotionPreset
 import com.example.model.DownloadUiState
 import com.example.model.GeneratedVideoClip
+import com.example.model.StudioAtmospherePreset
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
 import com.example.model.VideoGenerationModel
@@ -74,6 +75,7 @@ import com.example.ui.components.GeneratingProgressCard
 import com.example.ui.components.PhotoUploadCard
 import com.example.ui.components.SessionClipsStrip
 import com.example.ui.components.VideoConfigurationCard
+import com.example.ui.components.VideoShareSheetDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -90,6 +92,10 @@ fun VideoAnimatorScreen(
     resolution: VideoResolution,
     selectedVideoModel: VideoGenerationModel,
     motionPrompt: String,
+    selectedCameraMotion: CameraMotionPreset = CameraMotionPreset.AUTO,
+    selectedAtmosphere: StudioAtmospherePreset = StudioAtmospherePreset.AUTO,
+    isEnhancingPrompt: Boolean = false,
+    promptEnhanceError: String? = null,
     videoState: VideoUiState,
     selectedExportFormat: VideoExportFormat,
     selectedSaveLocation: VideoSaveLocation,
@@ -103,8 +109,13 @@ fun VideoAnimatorScreen(
     onDurationSecondsChanged: (Int) -> Unit,
     onResolutionSelected: (VideoResolution) -> Unit,
     onVideoModelSelected: (VideoGenerationModel) -> Unit,
+    onCameraMotionSelected: (CameraMotionPreset) -> Unit = {},
+    onAtmosphereSelected: (StudioAtmospherePreset) -> Unit = {},
     onPromptChange: (String) -> Unit,
+    onClearPrompt: (() -> Unit)? = null,
+    onEnhancePromptWithAi: (() -> Unit)? = null,
     onGenerateVideo: () -> Unit,
+    onCancelVideoGeneration: (() -> Unit)? = null,
     onSelectClip: (GeneratedVideoClip) -> Unit,
     onExportFormatSelected: (VideoExportFormat) -> Unit,
     onSaveLocationSelected: (VideoSaveLocation) -> Unit,
@@ -139,22 +150,38 @@ fun VideoAnimatorScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    var showEmptyGalleryHint by rememberSaveable { mutableStateOf(false) }
+
+    val handlePickerResult: (Uri?) -> Unit = { uri ->
+        if (uri != null) {
+            showEmptyGalleryHint = false
+            onPhotoPicked(uri)
+        } else {
+            coroutineScope.launch {
+                val hasPhotos = StudioSampleGallery.hasDeviceGalleryImages(context)
+                if (!hasPhotos) {
+                    showEmptyGalleryHint = true
+                }
+            }
+        }
+    }
+
     val documentPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) onPhotoPicked(uri)
+        handlePickerResult(uri)
     }
 
     val getContentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
-        if (uri != null) onPhotoPicked(uri)
+        handlePickerResult(uri)
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) onPhotoPicked(uri)
+        handlePickerResult(uri)
     }
 
     val saveAsLauncher = rememberLauncherForActivityResult(
@@ -237,6 +264,16 @@ fun VideoAnimatorScreen(
         }
     }
 
+    val launchAlternativeGalleryPicker = {
+        runCatching {
+            getContentLauncher.launch("image/*")
+        }.recoverCatching {
+            documentPickerLauncher.launch(arrayOf("image/*"))
+        }.onFailure {
+            onPhotoImportError("No se pudo abrir Google Fotos ni un selector alternativo en este dispositivo.")
+        }
+    }
+
     val launchGalleryPicker = {
         val launched = if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)) {
             runCatching {
@@ -248,12 +285,24 @@ fun VideoAnimatorScreen(
             false
         }
         if (!launched) {
+            launchAlternativeGalleryPicker()
+        }
+    }
+
+    val seedDeviceGallery = {
+        coroutineScope.launch {
             runCatching {
-                getContentLauncher.launch("image/*")
-            }.recoverCatching {
-                documentPickerLauncher.launch(arrayOf("image/*"))
-            }.onFailure {
-                onPhotoImportError("No se pudo abrir la galería de imágenes en este dispositivo.")
+                StudioSampleGallery.seedSamplesToDeviceGallery(context)
+            }.onSuccess { uris ->
+                showEmptyGalleryHint = false
+                if (uris.isNotEmpty()) {
+                    onPhotoPicked(uris.first())
+                    onStatusMessage("4 fotos HD guardadas en Pictures/SkillForge del dispositivo.")
+                } else {
+                    onPhotoImportError("No se pudieron guardar las fotos en la galería del dispositivo.")
+                }
+            }.onFailure { err ->
+                onPhotoImportError(err.localizedMessage ?: "No se pudo poblar la galería del dispositivo.")
             }
         }
     }
@@ -261,33 +310,11 @@ fun VideoAnimatorScreen(
     val useSampleStudioPhoto: () -> Unit = {
         coroutineScope.launch {
             runCatching {
-                val sampleFile = withContext(Dispatchers.IO) {
-                    val outFile = File(context.cacheDir, "sample_studio_photo.jpg")
-                    val bmp = BitmapFactory.decodeResource(
-                        context.resources,
-                        R.drawable.img_video_studio_placeholder_1796513638287
-                    ) ?: ContextCompat.getDrawable(
-                        context,
-                        R.drawable.img_video_studio_placeholder_1796513638287
-                    )?.let { drawable ->
-                        val w = drawable.intrinsicWidth.coerceAtLeast(720)
-                        val h = drawable.intrinsicHeight.coerceAtLeast(480)
-                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { created ->
-                            val canvas = Canvas(created)
-                            drawable.setBounds(0, 0, canvas.width, canvas.height)
-                            drawable.draw(canvas)
-                        }
-                    } ?: throw IllegalStateException("Recurso de ejemplo no disponible.")
-                    try {
-                        outFile.outputStream().use { out ->
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 94, out)
-                        }
-                    } finally {
-                        bmp.recycle()
-                    }
-                    outFile
-                }
-                onPhotoPicked(Uri.fromFile(sampleFile))
+                val sample = StudioSampleGallery.samples.last()
+                StudioSampleGallery.loadSampleToCacheUri(context, sample)
+            }.onSuccess { sampleUri ->
+                showEmptyGalleryHint = false
+                onPhotoPicked(sampleUri)
             }.onFailure {
                 onPhotoImportError("No se pudo cargar la imagen de ejemplo.")
             }
@@ -323,6 +350,27 @@ fun VideoAnimatorScreen(
                     onTakePhoto = { requestCameraWithPermission() },
                     onUseSamplePhoto = useSampleStudioPhoto,
                     onUseSkillDemoCard = onUseSkillDemoCard,
+                    onSelectStudioSample = { sample: StudioSamplePhoto ->
+                        coroutineScope.launch {
+                            runCatching {
+                                StudioSampleGallery.loadSampleToCacheUri(context, sample)
+                            }.onSuccess { sampleUri ->
+                                onPhotoPicked(sampleUri)
+                                onAspectRatioSelected(sample.recommendedAspect)
+                                onPromptChange(sample.suggestedPrompt)
+                            }.onFailure {
+                                onPhotoImportError("No se pudo cargar la muestra '${sample.title}'.")
+                            }
+                        }
+                    },
+                    onImportFromUrl = { url ->
+                        showEmptyGalleryHint = false
+                        onPhotoPicked(Uri.parse(url))
+                    },
+                    showEmptyGalleryHint = showEmptyGalleryHint,
+                    onSeedDeviceGallery = { seedDeviceGallery() },
+                    onPickAlternative = { launchAlternativeGalleryPicker() },
+                    onDismissEmptyGalleryHint = { showEmptyGalleryHint = false },
                     onRetryCameraPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
                     onOpenSettings = { openAppSettings() },
                     onClearPhoto = onClearPhoto
@@ -336,13 +384,22 @@ fun VideoAnimatorScreen(
                     resolution = resolution,
                     selectedVideoModel = selectedVideoModel,
                     motionPrompt = motionPrompt,
+                    selectedCameraMotion = selectedCameraMotion,
+                    selectedAtmosphere = selectedAtmosphere,
+                    isEnhancingPrompt = isEnhancingPrompt,
+                    promptEnhanceError = promptEnhanceError,
                     isGenerating = videoState is VideoUiState.Generating,
                     hasPhoto = selectedPhotoUri != null && !isImportingPhoto,
                     onAspectRatioSelected = onAspectRatioSelected,
                     onDurationSecondsChanged = onDurationSecondsChanged,
                     onResolutionSelected = onResolutionSelected,
                     onVideoModelSelected = onVideoModelSelected,
+                    onCameraMotionSelected = onCameraMotionSelected,
+                    onAtmosphereSelected = onAtmosphereSelected,
                     onPromptChange = onPromptChange,
+                    onClearPrompt = onClearPrompt,
+                    onEnhancePromptWithAi = onEnhancePromptWithAi,
+                    onUseQuickSamplePhoto = useSampleStudioPhoto,
                     onSelectSkillDemoPreset = onSelectSkillDemoPreset ?: {},
                     onGenerateVideo = onGenerateVideo
                 )
@@ -356,7 +413,8 @@ fun VideoAnimatorScreen(
                             GeneratingProgressCard(
                                 progress = videoState.progress,
                                 statusMessage = videoState.statusMessage,
-                                modelName = selectedVideoModel.id
+                                modelName = selectedVideoModel.id,
+                                onCancel = onCancelVideoGeneration
                             )
                         }
                         is VideoUiState.Success -> {

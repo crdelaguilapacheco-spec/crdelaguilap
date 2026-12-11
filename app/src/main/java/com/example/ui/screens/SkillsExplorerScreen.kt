@@ -30,11 +30,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.ClipboardHelper
 import com.example.model.GeminiSkillInfo
 import com.example.model.SearchUiState
 import com.example.ui.components.CliCommandBuilderCard
@@ -58,6 +60,7 @@ fun SkillsExplorerScreen(
     onAnimateDemo: (GeminiSkillInfo) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val copiedNotice = stringResource(R.string.copied_to_clipboard)
 
@@ -81,8 +84,17 @@ fun SkillsExplorerScreen(
                     selectedSkill = selectedSkill,
                     onSelectSkill = onSelectSkill,
                     onCopyCommand = { cmd ->
-                        clipboardManager.setText(AnnotatedString(cmd))
-                        onCopiedMessage(copiedNotice)
+                        val copied = ClipboardHelper.copyText(
+                            context = context,
+                            label = "Comando CLI Gemini",
+                            text = cmd
+                        ) || runCatching {
+                            clipboardManager.setText(AnnotatedString(cmd))
+                            true
+                        }.getOrDefault(false)
+                        onCopiedMessage(
+                            if (copied) copiedNotice else "No se pudo copiar al portapapeles."
+                        )
                     },
                     onResearchSkill = onResearchSkill,
                     onAnimateDemo = onAnimateDemo
@@ -94,7 +106,8 @@ fun SkillsExplorerScreen(
                     queryText = queryText,
                     searchState = searchState,
                     onQueryChange = onQueryChange,
-                    onRunSearch = onRunSearch
+                    onRunSearch = onRunSearch,
+                    onStatusMessage = onCopiedMessage
                 )
             }
 
@@ -182,8 +195,17 @@ fun SkillsExplorerScreen(
                         isSelected = skill.id == selectedSkill.id,
                         onSelect = { onSelectSkill(skill) },
                         onCopySample = { cmd ->
-                            clipboardManager.setText(AnnotatedString(cmd))
-                            onCopiedMessage(copiedNotice)
+                            val copied = ClipboardHelper.copyText(
+                                context = context,
+                                label = "Comando CLI Gemini",
+                                text = cmd
+                            ) || runCatching {
+                                clipboardManager.setText(AnnotatedString(cmd))
+                                true
+                            }.getOrDefault(false)
+                            onCopiedMessage(
+                                if (copied) copiedNotice else "No se pudo copiar al portapapeles."
+                            )
                         },
                         onAnimateDemo = onAnimateDemo,
                         modifier = Modifier.animateItem()

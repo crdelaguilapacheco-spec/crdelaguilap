@@ -17,16 +17,22 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoAwesomeMotion
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Crop169
 import androidx.compose.material.icons.rounded.CropPortrait
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -49,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.SkillCatalog
+import com.example.model.CameraMotionPreset
+import com.example.model.StudioAtmospherePreset
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoGenerationModel
 import com.example.model.VideoModelAuthType
@@ -63,13 +71,22 @@ fun VideoConfigurationCard(
     resolution: VideoResolution,
     selectedVideoModel: VideoGenerationModel,
     motionPrompt: String,
+    selectedCameraMotion: CameraMotionPreset = CameraMotionPreset.AUTO,
+    selectedAtmosphere: StudioAtmospherePreset = StudioAtmospherePreset.AUTO,
+    isEnhancingPrompt: Boolean = false,
+    promptEnhanceError: String? = null,
     isGenerating: Boolean,
     hasPhoto: Boolean,
     onAspectRatioSelected: (VideoAspectRatio) -> Unit,
     onDurationSecondsChanged: (Int) -> Unit,
     onResolutionSelected: (VideoResolution) -> Unit,
     onVideoModelSelected: (VideoGenerationModel) -> Unit,
+    onCameraMotionSelected: (CameraMotionPreset) -> Unit = {},
+    onAtmosphereSelected: (StudioAtmospherePreset) -> Unit = {},
     onPromptChange: (String) -> Unit,
+    onClearPrompt: (() -> Unit)? = null,
+    onEnhancePromptWithAi: (() -> Unit)? = null,
+    onUseQuickSamplePhoto: (() -> Unit)? = null,
     onSelectSkillDemoPreset: (com.example.data.SkillDemoPreset) -> Unit = {},
     onGenerateVideo: () -> Unit
 ) {
@@ -193,9 +210,9 @@ fun VideoConfigurationCard(
                 ) {
                     val infoMessage = when {
                         selectedVideoModel.authType == VideoModelAuthType.OPENROUTER_API && !hasOpenRouterKey ->
-                            "${selectedVideoModel.label} requiere OPENROUTER_API_KEY en AI Studio Secrets. Puedes usar 'Gemini 4 Motion' o 'Gemini 3.8 Flash FX' ahora mismo."
+                            "${selectedVideoModel.label} requiere OPENROUTER_API_KEY en AI Studio Secrets. Puedes usar 'Nano Banana Pro' o 'Gemini 4 Motion' ahora mismo."
                         selectedVideoModel.authType == VideoModelAuthType.GEMINI_API && !hasGeminiKey ->
-                            "${selectedVideoModel.label} requiere GEMINI_API_KEY en AI Studio Secrets. Puedes usar 'Gemini 4 Motion' o 'Gemini 3.8 Flash FX' ahora mismo."
+                            "${selectedVideoModel.label} requiere GEMINI_API_KEY en AI Studio Secrets. Puedes usar 'Nano Banana Pro' o 'Gemini 4 Motion' ahora mismo."
                         else -> "${selectedVideoModel.id}: ${selectedVideoModel.description}"
                     }
                     Text(
@@ -366,6 +383,90 @@ fun VideoConfigurationCard(
                 )
             }
 
+            // Director Presets: Camera Motion
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(R.string.camera_motion_label),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = selectedCameraMotion.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CameraMotionPreset.entries.forEach { motion ->
+                        FilterChip(
+                            selected = selectedCameraMotion == motion,
+                            onClick = { onCameraMotionSelected(motion) },
+                            label = { Text(motion.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("camera_motion_chip_${motion.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
+            // Director Presets: Visual Atmosphere
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(R.string.atmosphere_label),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = selectedAtmosphere.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StudioAtmospherePreset.entries.forEach { atmo ->
+                        FilterChip(
+                            selected = selectedAtmosphere == atmo,
+                            onClick = { onAtmosphereSelected(atmo) },
+                            label = { Text(atmo.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("atmosphere_chip_${atmo.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -471,18 +572,89 @@ fun VideoConfigurationCard(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.motion_prompt_label),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(R.string.motion_prompt_label),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (onEnhancePromptWithAi != null) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(enabled = !isGenerating && !isEnhancingPrompt) {
+                                    onEnhancePromptWithAi()
+                                }
+                                .testTag("enhance_prompt_ai_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (isEnhancingPrompt) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                    Text(
+                                        text = "Optimizando…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = if (hasPhoto) "Sugerir con Gemini" else "Mejorar prompt IA",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 OutlinedTextField(
                     value = motionPrompt,
                     onValueChange = onPromptChange,
+                    enabled = !isGenerating,
                     placeholder = { Text(stringResource(R.string.motion_prompt_hint)) },
                     shape = RoundedCornerShape(14.dp),
-                    maxLines = 3,
+                    maxLines = 4,
+                    trailingIcon = if (motionPrompt.isNotBlank() && !isGenerating && !isEnhancingPrompt) {
+                        {
+                            IconButton(
+                                onClick = { onClearPrompt?.invoke() ?: onPromptChange("") },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("clear_prompt_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Limpiar prompt",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = MaterialTheme.colorScheme.secondary,
                         unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
@@ -491,6 +663,21 @@ fun VideoConfigurationCard(
                         .fillMaxWidth()
                         .testTag("motion_prompt_input")
                 )
+
+                if (!promptEnhanceError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = promptEnhanceError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier
@@ -521,11 +708,40 @@ fun VideoConfigurationCard(
             }
 
             if (!hasPhoto) {
-                Text(
-                    text = "Selecciona o captura una foto arriba (o usa la fotografía de ejemplo) para animarla con tu prompt.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Selecciona o captura una foto arriba (o carga una de estudio) para animarla con tu prompt.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (onUseQuickSamplePhoto != null) {
+                            OutlinedButton(
+                                onClick = onUseQuickSamplePhoto,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("quick_sample_from_config_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Cargar foto de estudio ahora")
+                            }
+                        }
+                    }
+                }
             }
 
             Box(

@@ -10,10 +10,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,9 +32,11 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -49,21 +50,30 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
+import com.example.data.ClipboardHelper
+import com.example.data.ShareIntentHelper
 import com.example.data.SkillCatalog
 import com.example.model.GeminiSkillInfo
 import com.example.model.GroundedResult
@@ -82,8 +92,16 @@ fun HeroBannerCard() {
                 .fillMaxWidth()
                 .height(192.dp)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_skills_hero_banner_1796513637990),
+            val context = LocalContext.current
+            val bannerRequest = remember(context) {
+                ImageRequest.Builder(context)
+                    .data(R.drawable.img_skills_hero_banner_1796513637990)
+                    .size(960, 540)
+                    .crossfade(true)
+                    .build()
+            }
+            AsyncImage(
+                model = bannerRequest,
                 contentDescription = "Banner de habilidades Gemini",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -363,7 +381,9 @@ fun SearchGroundingSection(
     queryText: String,
     searchState: SearchUiState,
     onQueryChange: (String) -> Unit,
-    onRunSearch: (String?) -> Unit
+    onRunSearch: (String?) -> Unit,
+    onStatusMessage: (String) -> Unit = {},
+    onShareSearchResult: ((GroundedResult, String) -> Unit)? = null
 ) {
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -502,7 +522,12 @@ fun SearchGroundingSection(
                             MarkdownLiteText(markdown = searchState.partialText)
                         }
                     }
-                    is SearchUiState.Success -> GroundedResultView(result = searchState.result)
+                    is SearchUiState.Success -> GroundedResultView(
+                        result = searchState.result,
+                        queryText = queryText,
+                        onStatusMessage = onStatusMessage,
+                        onShareSearchResult = onShareSearchResult
+                    )
                     is SearchUiState.Error -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -536,7 +561,14 @@ fun SearchGroundingSection(
 }
 
 @Composable
-private fun GroundedResultView(result: GroundedResult) {
+private fun GroundedResultView(
+    result: GroundedResult,
+    queryText: String,
+    onStatusMessage: (String) -> Unit,
+    onShareSearchResult: ((GroundedResult, String) -> Unit)? = null
+) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val uriHandler = LocalUriHandler.current
 
     Column(
@@ -652,6 +684,85 @@ private fun GroundedResultView(result: GroundedResult) {
                 }
             }
         }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = {
+                    if (onShareSearchResult != null) {
+                        onShareSearchResult(result, queryText)
+                    } else {
+                        ShareIntentHelper.shareSearchResult(
+                            context = context,
+                            result = result,
+                            query = queryText,
+                            onError = onStatusMessage
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("share_search_result_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Share,
+                    contentDescription = stringResource(R.string.share_search_result_cta),
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.share_search_result_cta),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    val shareText = ShareIntentHelper.buildSearchResultShareText(
+                        result = result,
+                        query = queryText
+                    )
+                    val copied = ClipboardHelper.copyText(
+                        context = context,
+                        label = "Resultado de búsqueda SkillForge",
+                        text = shareText
+                    ) || runCatching {
+                        clipboardManager.setText(AnnotatedString(shareText))
+                        true
+                    }.getOrDefault(false)
+                    onStatusMessage(
+                        if (copied) "Resultado y fuentes copiados al portapapeles."
+                        else "No se pudo copiar el resultado al portapapeles."
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("copy_search_result_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = stringResource(R.string.copy_search_result_cta),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.copy_search_result_cta),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1
+                )
+            }
+        }
     }
 }
 
@@ -686,21 +797,21 @@ fun SkillDetailCard(
             .testTag("skill_card_${skill.id}")
             .then(modifier)
     ) {
-        Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .fillMaxHeight()
-                    .background(
-                        if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent
-                    )
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+        val accentColor = MaterialTheme.colorScheme.primary
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    if (isSelected) {
+                        drawRect(
+                            color = accentColor,
+                            size = Size(4.dp.toPx(), size.height)
+                        )
+                    }
+                }
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -816,7 +927,6 @@ fun SkillDetailCard(
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
-                }
             }
         }
     }

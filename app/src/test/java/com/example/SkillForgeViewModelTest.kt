@@ -8,11 +8,13 @@ import com.example.data.SkillSearchDataSource
 import com.example.data.VideoAnimationDataSource
 import com.example.data.VideoExportDataSource
 import com.example.model.AppDestination
+import com.example.model.CameraMotionPreset
 import com.example.model.GeneratedVideoClip
 import com.example.model.GroundedResult
 import com.example.model.GroundedSource
 import com.example.model.SearchUiState
 import com.example.model.SkillForgeUiState
+import com.example.model.StudioAtmospherePreset
 import com.example.model.VideoAspectRatio
 import com.example.model.VideoExportFormat
 import com.example.model.VideoGenerationModel
@@ -78,9 +80,16 @@ class SkillForgeViewModelTest {
                 durationSeconds = durationSeconds,
                 resolution = resolution,
                 interactionId = "int_123",
-                modelUsed = videoModel.id
+                modelUsed = videoModel.id,
+                directorSummary = "Coreografía generada para: $prompt"
             )
         }
+
+        override suspend fun enhanceMotionPrompt(
+            photoUri: Uri?,
+            draftPrompt: String,
+            aspectRatio: VideoAspectRatio
+        ): String = "Zoom lento cinematográfico con luces neón para: ${draftPrompt.ifBlank { "escena" }}"
     }
 
     private class FakeExportDataSource : VideoExportDataSource {
@@ -203,7 +212,9 @@ class SkillForgeViewModelTest {
     @Test
     fun allVideoModelsCanBeSelectedAndPresetsUpdatePrompt() {
         val vm = createViewModel()
-        assertEquals(7, VideoGenerationModel.entries.size)
+        assertEquals(11, VideoGenerationModel.entries.size)
+        assertTrue(VideoGenerationModel.entries.contains(VideoGenerationModel.NANO_BANANA_PRO_VIDEO))
+        assertTrue(VideoGenerationModel.entries.contains(VideoGenerationModel.VEO_3))
         VideoGenerationModel.entries.forEach { model ->
             vm.onVideoModelSelected(model)
             assertEquals(model, vm.uiState.value.videoModel)
@@ -215,6 +226,28 @@ class SkillForgeViewModelTest {
             vm.onMotionPromptChanged(preset)
             assertEquals(preset, vm.uiState.value.motionPrompt)
         }
+    }
+
+    @Test
+    fun veo3AndNanoBananaProModelsHaveValidDefaultsAndParameters() {
+        assertEquals("gemini-3-pro-image", VideoGenerationModel.NANO_BANANA_PRO_VIDEO.id)
+        assertEquals("veo-3.0-generate-001", VideoGenerationModel.VEO_3.id)
+
+        val (dur720, res720) = com.example.data.InteractionsVideoRepository.resolveVeoParameters(
+            model = VideoGenerationModel.VEO_3,
+            durationSeconds = 5,
+            resolution = VideoResolution.RES_720P
+        )
+        assertEquals(4, dur720)
+        assertEquals("720p", res720)
+
+        val (dur1080, res1080) = com.example.data.InteractionsVideoRepository.resolveVeoParameters(
+            model = VideoGenerationModel.VEO_3,
+            durationSeconds = 5,
+            resolution = VideoResolution.RES_1080P
+        )
+        assertEquals(8, dur1080)
+        assertEquals("1080p", res1080)
     }
 
     @Test
@@ -291,5 +324,47 @@ class SkillForgeViewModelTest {
         val expectedPreset = SkillCatalog.skillDemoPresets.first { it.skillId == "gemini-interactions-api" }
         assertEquals(expectedPreset.prompt, vm.uiState.value.motionPrompt)
         assertEquals(expectedPreset.recommendedModel, vm.uiState.value.videoModel)
+    }
+
+    @Test
+    fun studioSampleGalleryContainsFourDistinctEmulatorReadyPhotos() {
+        val samples = com.example.data.StudioSampleGallery.samples
+        assertEquals(4, samples.size)
+        assertEquals(4, samples.map { it.id }.distinct().size)
+        samples.forEach { sample ->
+            assertTrue(sample.title.isNotBlank())
+            assertTrue(sample.subtitle.isNotBlank())
+            assertTrue(sample.suggestedPrompt.isNotBlank())
+            assertTrue(sample.drawableResId != 0)
+        }
+    }
+
+    @Test
+    fun clearAndEnhanceMotionPromptUpdatesStateCleanly() = runTest {
+        val vm = createViewModel()
+        vm.clearMotionPrompt()
+        assertEquals("", vm.uiState.value.motionPrompt)
+
+        vm.onMotionPromptChanged("lluvia neón sobre retrato")
+        vm.enhanceMotionPromptWithAi()
+        advanceUntilIdle()
+
+        assertEquals(
+            "Zoom lento cinematográfico con luces neón para: lluvia neón sobre retrato",
+            vm.uiState.value.motionPrompt
+        )
+    }
+
+    @Test
+    fun studioDirectorCameraMotionAndAtmosphereSelectionUpdatesState() {
+        val vm = createViewModel()
+        assertEquals(com.example.model.CameraMotionPreset.AUTO, vm.uiState.value.selectedCameraMotion)
+        assertEquals(com.example.model.StudioAtmospherePreset.AUTO, vm.uiState.value.selectedAtmosphere)
+
+        vm.onCameraMotionSelected(com.example.model.CameraMotionPreset.ORBIT)
+        vm.onAtmosphereSelected(com.example.model.StudioAtmospherePreset.NEON_SWEEP)
+
+        assertEquals(com.example.model.CameraMotionPreset.ORBIT, vm.uiState.value.selectedCameraMotion)
+        assertEquals(com.example.model.StudioAtmospherePreset.NEON_SWEEP, vm.uiState.value.selectedAtmosphere)
     }
 }

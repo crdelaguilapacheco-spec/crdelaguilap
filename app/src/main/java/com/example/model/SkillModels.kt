@@ -86,7 +86,8 @@ enum class VideoModelAuthType {
     FIREBASE_AI,
     FIREBASE_AI_IMAGE,
     OPENROUTER_API,
-    GEMINI_API
+    GEMINI_API,
+    VIDEO_GATEWAY
 }
 
 enum class VideoGenerationModel(
@@ -184,6 +185,38 @@ enum class VideoGenerationModel(
         authType = VideoModelAuthType.FIREBASE_AI,
         badgeText = "Cine Pro",
         description = "Motor especializado en dirección cinematográfica profunda, viñetas y transiciones de cámara fluidas."
+    ),
+    AUTO_VIDEO_PROVIDER(
+        id = "auto",
+        label = "Auto (Kling / Runway / Luma)",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.VIDEO_GATEWAY,
+        badgeText = "Automático",
+        description = "El servidor elige el primer proveedor configurado: Kling, Runway o Luma."
+    ),
+    KLING_VIDEO(
+        id = "kling-3.0",
+        label = "Kling AI 3.0",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.VIDEO_GATEWAY,
+        badgeText = "Foto→Video",
+        description = "Generación real de video desde la fotografía mediante Kling AI."
+    ),
+    RUNWAY_VIDEO(
+        id = "gen4_turbo",
+        label = "Runway Gen-4 Turbo",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.VIDEO_GATEWAY,
+        badgeText = "Foto→Video",
+        description = "Generación real de video desde la fotografía mediante Runway."
+    ),
+    LUMA_VIDEO(
+        id = "ray-3.2",
+        label = "Luma Ray 3.2",
+        requiresApiKey = false,
+        authType = VideoModelAuthType.VIDEO_GATEWAY,
+        badgeText = "Foto→Video",
+        description = "Generación real de video desde la fotografía mediante Luma Dream Machine."
     )
 }
 

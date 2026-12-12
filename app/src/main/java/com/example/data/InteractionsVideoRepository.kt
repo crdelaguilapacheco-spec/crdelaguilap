@@ -606,7 +606,7 @@ class InteractionsVideoRepository(
         val imageBase64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
         val requestJson = JSONObject()
             .put("provider", provider)
-            .put("prompt", "$prompt. Preserve the original face, identity, age appearance, hairstyle, body proportions and clothing. Keep all people fully visible.")
+            .put("prompt", "$prompt. Preserve the original face, identity, age appearance, hairstyle, body proportions and clothing. Keep all people fully visible head-to-toe; do not crop heads, legs or feet.")
             .put("image_base64", imageBase64)
             .put("mime_type", "image/jpeg")
             .put("aspect_ratio", aspectRatio.apiValue)

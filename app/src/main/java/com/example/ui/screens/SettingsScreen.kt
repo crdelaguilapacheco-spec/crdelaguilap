@@ -43,6 +43,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -72,6 +74,7 @@ import com.example.data.ApkInstallerExporter
 import com.example.data.ClipboardHelper
 import com.example.data.DeviceFileDownloader
 import com.example.data.SavedApkResult
+import com.example.data.VideoGatewayPreferences
 import com.example.ui.components.formatClipFileSize
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.launch
@@ -145,6 +148,9 @@ fun SettingsScreen(
         BuildConfig.OPENROUTER_API_KEY.isNotBlank() &&
             BuildConfig.OPENROUTER_API_KEY != "MY_OPENROUTER_API_KEY"
     }
+    val gatewayPreferences = remember { VideoGatewayPreferences(context) }
+    var gatewayUrl by remember { mutableStateOf(gatewayPreferences.baseUrl) }
+    var gatewayToken by remember { mutableStateOf(gatewayPreferences.accessToken) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -271,6 +277,54 @@ fun SettingsScreen(
                             isActive = hasInteractionsKey,
                             modifier = Modifier.padding(16.dp)
                         )
+                    }
+                }
+            }
+
+            item {
+                SettingsGroupSection(label = "PROVEEDORES MULTIMODELO") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Conecta el gateway de video para usar Kling AI, Runway y Luma. Las API Keys de esos proveedores permanecen en el servidor, no dentro del APK.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = gatewayUrl,
+                            onValueChange = { gatewayUrl = it },
+                            label = { Text("URL HTTPS del servidor") },
+                            placeholder = { Text("https://tu-servidor.example.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = gatewayToken,
+                            onValueChange = { gatewayToken = it },
+                            label = { Text("Token de acceso del gateway") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                val normalized = gatewayUrl.trim().trimEnd('/')
+                                if (!normalized.startsWith("https://")) {
+                                    onStatusMessage("La URL del gateway debe comenzar con https://")
+                                } else if (gatewayToken.isBlank()) {
+                                    onStatusMessage("Introduce el token de acceso que configuraste en el servidor.")
+                                } else {
+                                    runCatching { gatewayPreferences.save(normalized, gatewayToken) }
+                                        .onSuccess { onStatusMessage("Conexión del gateway guardada cifrada en este dispositivo.") }
+                                        .onFailure { onStatusMessage(it.localizedMessage ?: "No se pudo guardar la configuración del gateway.") }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("GUARDAR CONEXIÓN DE VIDEO")
+                        }
                     }
                 }
             }

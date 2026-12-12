@@ -16,6 +16,9 @@ jobs:
   gemini-smoke-test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: gemini-4-hydrogen
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,7 +36,9 @@ jobs:
           python -m pip install -r backend/requirements.txt
 
       - name: Verify Gemini Interactions API
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: gemini-4-hydrogen
+        if: ${{ env.GEMINI_API_KEY != '' }}
         run: python backend/test_interactions.py
+
+      - name: Explain skipped live API test
+        if: ${{ env.GEMINI_API_KEY == '' }}
+        run: echo "::notice::Live Gemini API test skipped because the GEMINI_API_KEY repository secret is not configured. Add it in Settings > Secrets and variables > Actions to enable the test."

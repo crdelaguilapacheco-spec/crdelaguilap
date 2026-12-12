@@ -561,7 +561,131 @@ class InteractionsVideoRepository(
                 fallbackName = FIREBASE_PRIMARY_MODEL,
                 onProgressUpdate = onProgressUpdate
             )
+            VideoGenerationModel.AUTO_VIDEO_PROVIDER -> generateViaVideoGateway(
+                photoUri, prompt, aspectRatio, durationSeconds, resolution, "auto", null, onProgressUpdate
+            )
+            VideoGenerationModel.KLING_VIDEO -> generateViaVideoGateway(
+                photoUri, prompt, aspectRatio, durationSeconds, resolution, "kling", VideoGenerationModel.KLING_VIDEO.id, onProgressUpdate
+            )
+            VideoGenerationModel.RUNWAY_VIDEO -> generateViaVideoGateway(
+                photoUri, prompt, aspectRatio, durationSeconds, resolution, "runway", VideoGenerationModel.RUNWAY_VIDEO.id, onProgressUpdate
+            )
+            VideoGenerationModel.LUMA_VIDEO -> generateViaVideoGateway(
+                photoUri, prompt, aspectRatio, durationSeconds, resolution, "luma", VideoGenerationModel.LUMA_VIDEO.id, onProgressUpdate
+            )
         }
+    }
+
+    private suspend fun generateViaVideoGateway(
+        photoUri: Uri,
+        prompt: String,
+        aspectRatio: VideoAspectRatio,
+        durationSeconds: Int,
+        resolution: VideoResolution,
+        provider: String,
+        model: String?,
+        onProgressUpdate: (Float, String) -> Unit
+    ): GeneratedVideoClip {
+        val gateway = VideoGatewayPreferences(context)
+        val baseUrl = gateway.baseUrl.trim().trimEnd('/')
+        val accessToken = gateway.accessToken
+        require(baseUrl.startsWith("https://")) {
+            "Configura la URL HTTPS del gateway en Ajustes → Proveedores Multimodelo."
+        }
+        require(accessToken.isNotBlank()) {
+            "Configura el token de acceso del gateway en Ajustes → Proveedores Multimodelo."
+        }
+
+        onProgressUpdate(0.06f, "Preparando fotografía para el proveedor $provider…")
+        val bitmap = decodeScaledBitmap(photoUri, MAX_IMAGE_EDGE_PX)
+        val imageBytes = ByteArrayOutputStream().use { output ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output)
+            output.toByteArray()
+        }
+        if (!bitmap.isRecycled) bitmap.recycle()
+        val imageBase64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
+        val requestJson = JSONObject()
+            .put("provider", provider)
+            .put("prompt", "$prompt. Preserve the original face, identity, age appearance, hairstyle, body proportions and clothing. Keep all people fully visible head-to-toe; do not crop heads, legs or feet.")
+            .put("image_base64", imageBase64)
+            .put("mime_type", "image/jpeg")
+            .put("aspect_ratio", aspectRatio.apiValue)
+            .put("duration_seconds", durationSeconds.coerceIn(5, 15))
+            .put("resolution", if (resolution.apiValue == "1080p") "1080p" else "720p")
+        if (!model.isNullOrBlank()) requestJson.put("model", model)
+
+        onProgressUpdate(0.14f, "Enviando solicitud segura al gateway de video…")
+        val createRequest = Request.Builder()
+            .url("$baseUrl/api/video/generate")
+            .header("Authorization", "Bearer $accessToken")
+            .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        val createResponse = client.newCall(createRequest).execute()
+        val createBody = createResponse.body?.string().orEmpty()
+        if (!createResponse.isSuccessful) {
+            throw IOException("Gateway HTTP ${createResponse.code}: ${createBody.take(900)}")
+        }
+        val created = JSONObject(createBody)
+        val selectedProvider = created.optString("provider", provider)
+        val taskId = created.optString("task_id")
+        val selectedModel = created.optString("model", model ?: "auto")
+        if (taskId.isBlank()) throw IOException("El gateway no devolvió el identificador de generación.")
+
+        val successStates = setOf("succeeded", "completed", "success")
+        val failureStates = setOf("failed", "error", "cancelled", "canceled")
+        var finalVideoUrl: String? = null
+        for (attempt in 0 until 120) {
+            kotlinx.coroutines.delay(5000L)
+            onProgressUpdate(
+                (0.20f + (attempt.coerceAtMost(90) / 120f) * 0.68f).coerceAtMost(0.88f),
+                "Generando con $selectedProvider · consulta ${attempt + 1}/120…"
+            )
+            val pollRequest = Request.Builder()
+                .url("$baseUrl/api/video/tasks/$selectedProvider/$taskId")
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            val pollResponse = client.newCall(pollRequest).execute()
+            val pollBody = pollResponse.body?.string().orEmpty()
+            if (!pollResponse.isSuccessful) {
+                throw IOException("Error consultando la tarea (${pollResponse.code}): ${pollBody.take(900)}")
+            }
+            val polled = JSONObject(pollBody)
+            val state = polled.optString("status", "unknown").lowercase()
+            if (state in successStates) {
+                finalVideoUrl = polled.optString("video_url").takeIf { it.isNotBlank() }
+                if (finalVideoUrl == null) throw IOException("El proveedor terminó, pero no devolvió la URL del video.")
+                break
+            }
+            if (state in failureStates) {
+                throw IOException(polled.optString("error").ifBlank { "El proveedor $selectedProvider no pudo generar el video." })
+            }
+        }
+        val videoUrl = finalVideoUrl ?: throw IOException("La generación superó el tiempo de espera. Revisa el historial de tareas del proveedor antes de volver a intentarlo.")
+
+        onProgressUpdate(0.92f, "Descargando video MP4 al dispositivo…")
+        val downloadRequest = Request.Builder().url(videoUrl).get().build()
+        val downloadResponse = client.newCall(downloadRequest).execute()
+        if (!downloadResponse.isSuccessful) throw IOException("No se pudo descargar el video MP4 (${downloadResponse.code}).")
+        val outputFile = File(context.cacheDir, "skillforge_${selectedProvider}_${System.currentTimeMillis()}.mp4")
+        downloadResponse.body?.byteStream()?.use { input ->
+            outputFile.outputStream().use { output -> input.copyTo(output) }
+        } ?: throw IOException("El proveedor devolvió un archivo de video vacío.")
+        if (!outputFile.exists() || outputFile.length() == 0L) throw IOException("El video descargado está vacío.")
+
+        onProgressUpdate(1f, "Video listo: ${outputFile.name}")
+        return GeneratedVideoClip(
+            id = taskId,
+            localFilePath = outputFile.absolutePath,
+            sourcePhotoUri = photoUri,
+            prompt = prompt,
+            aspectRatio = aspectRatio,
+            durationSeconds = durationSeconds.coerceIn(5, 15),
+            resolution = resolution,
+            interactionId = taskId,
+            modelUsed = "$selectedProvider / $selectedModel",
+            directorSummary = "Generación real mediante el gateway SkillForge ($selectedProvider)."
+        )
     }
 
     private fun enrichPromptWithDirectorHints(

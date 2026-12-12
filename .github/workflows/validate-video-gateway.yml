@@ -1,0 +1,25 @@
+name: Validate SkillForge video gateway
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/multimodel-video-backend
+    paths:
+      - 'backend/**'
+      - '.github/workflows/validate-video-gateway.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Compile backend modules
+        run: python -m compileall -q backend
+      - name: Import FastAPI app
+        run: python -c "from backend.video_api import app; print(app.title)"

@@ -1,25 +1,31 @@
 name: Build SkillForge Android APK
+
 on:
   workflow_dispatch:
   push:
     branches:
       - main
-      - feature/multimodel-video-backend
+      - fix/review-android-root-2026-12-12
     paths:
       - 'app/**'
       - 'gradle/**'
+      - 'gradlew'
       - 'gradle.properties'
-      - 'settings.gradle.kts'
-      - 'build.gradle.kts'
+      - 'settings.gradle'
+      - 'build.gradle'
       - '.github/workflows/build-skillforge-android-apk.yml'
+
 permissions:
   contents: read
+
+concurrency:
+  group: skillforge-android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Compile and verify root Android app
     runs-on: ubuntu-latest
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -28,23 +34,35 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Accept licenses and install Android SDK packages
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Install required Android SDK packages
         run: |
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then echo "Android sdkmanager not found"; exit 1; fi
-          yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" --list | grep -E 'platforms;android-36|build-tools;36' || true
-          "$SDKMANAGER" --install 'platforms;android-36' 'build-tools;36.0.0'
-      - name: Make Gradle wrapper executable
-        run: chmod +x ./gradlew
+          yes | sdkmanager --licenses
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - name: Verify Gradle wrapper
-        run: ./gradlew --version
-      - name: Build the actual root Android app
-        run: ./gradlew --no-daemon :app:assembleDebug --stacktrace
-      - name: Upload debug APK
+        run: |
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+          chmod +x gradlew
+          ./gradlew --version
+      - name: Verify Android project files
+        run: |
+          test -f settings.gradle
+          test -f build.gradle
+          test -f app/build.gradle
+          test -f app/src/main/AndroidManifest.xml
+          test -f app/src/main/java/com/dpcr/skillforge/MainActivity.java
+      - name: Build debug APK
+        run: ./gradlew --no-daemon clean :app:assembleDebug --stacktrace
+      - name: Verify APK
+        run: test -s app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: SkillForge-Android-debug-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14

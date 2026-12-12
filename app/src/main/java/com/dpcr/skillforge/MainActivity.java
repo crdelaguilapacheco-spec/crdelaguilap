@@ -22,6 +22,8 @@ public class MainActivity extends Activity {
     private EditText endpoint, apiKey, model, prompt;
     private Spinner provider;
     private TextView transcript, status;
+    private Button sendButton;
+    private boolean providerInitialized = false;
     private android.content.SharedPreferences prefs;
 
     @Override public void onCreate(Bundle state) {
@@ -70,12 +72,18 @@ public class MainActivity extends Activity {
         root.addView(label("Conversación",18,true)); transcript = label("¡Hola! Configura tu proveedor y escribe un mensaje.",15,false);
         transcript.setBackgroundColor(0xFFFFFFFF); transcript.setPadding(14,14,14,14); root.addView(transcript);
         prompt = field("Escribe tu mensaje…","",false); prompt.setSingleLine(false); prompt.setMinLines(2); root.addView(prompt);
-        Button send = new Button(this); send.setText("Enviar mensaje"); root.addView(send); send.setOnClickListener(v -> sendMessage());
+        sendButton = new Button(this); sendButton.setText("Enviar mensaje"); root.addView(sendButton); sendButton.setOnClickListener(v -> sendMessage());
         status = label("Listo",12,false); root.addView(status);
         root.addView(label("La clave se guarda cifrada. Usa una clave API propia y activa. No pegues la palabra 'Bearer' ni compartas tu clave. OpenRouter requiere una clave sk-or-v1-… y saldo/créditos disponibles.",12,false));
+        String savedEndpoint = prefs.getString("endpoint", "https://openrouter.ai/api/v1/chat/completions");
+        int savedProvider = 1;
+        String[] endpointOptions = {"https://api.openai.com/v1/chat/completions","https://openrouter.ai/api/v1/chat/completions","http://192.168.1.100:11434/v1/chat/completions","https://generativelanguage.googleapis.com/v1beta/openai/chat/completions","https://api.deepseek.com/v1/chat/completions","https://api.groq.com/openai/v1/chat/completions","https://api.mistral.ai/v1/chat/completions","https://api.together.xyz/v1/chat/completions","https://api.cerebras.ai/v1/chat/completions","https://api.x.ai/v1/chat/completions","https://api.fireworks.ai/inference/v1/chat/completions","https://api.perplexity.ai/chat/completions","http://127.0.0.1:3000/v1/chat/completions","http://127.0.0.1:8000/v1/chat/completions"};
+        for (int i=0; i<endpointOptions.length; i++) if (savedEndpoint.equals(endpointOptions[i])) savedProvider=i;
+        provider.setSelection(savedProvider);
         provider.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             public void onNothingSelected(AdapterView<?> a) {}
             public void onItemSelected(AdapterView<?> a, View v, int pos, long id) {
+                if (!providerInitialized) { providerInitialized = true; return; }
                 String[] urls = {"https://api.openai.com/v1/chat/completions","https://openrouter.ai/api/v1/chat/completions","http://192.168.1.100:11434/v1/chat/completions","https://generativelanguage.googleapis.com/v1beta/openai/chat/completions","https://api.deepseek.com/v1/chat/completions","https://api.groq.com/openai/v1/chat/completions","https://api.mistral.ai/v1/chat/completions","https://api.together.xyz/v1/chat/completions","https://api.cerebras.ai/v1/chat/completions","https://api.x.ai/v1/chat/completions","https://api.fireworks.ai/inference/v1/chat/completions","https://api.perplexity.ai/chat/completions","http://127.0.0.1:3000/v1/chat/completions","http://127.0.0.1:8000/v1/chat/completions"};
                 String[] models = {"gpt-4o-mini","openai/gpt-4o-mini","llama3.2:3b","gemini-2.5-flash","deepseek-chat","llama-3.3-70b-versatile","mistral-small-latest","meta-llama/Llama-3.3-70B-Instruct-Turbo","llama3.3-70b","grok-3-mini","accounts/fireworks/models/llama-v3p3-70b-instruct","sonar","gemini-2.5-flash","your-model-id"};
                 endpoint.setText(urls[pos]); model.setText(models[pos]);
@@ -90,13 +98,14 @@ public class MainActivity extends Activity {
     }
     private void sendMessage() {
         final String text = prompt.getText().toString().trim(); if (text.isEmpty()) return;
+        if (sendButton != null) sendButton.setEnabled(false);
         final String url = endpoint.getText().toString().trim(); final String key = normalizeKey(apiKey.getText().toString());
         final String mdl = model.getText().toString().trim();
-        if (url.isEmpty() || mdl.isEmpty()) { status.setText("Completa el endpoint y el modelo."); return; }
+        if (url.isEmpty() || mdl.isEmpty()) { status.setText("Completa el endpoint y el modelo."); if(sendButton!=null)sendButton.setEnabled(true); return; }
         if (url.startsWith("https://openrouter.ai/") && !key.startsWith("sk-or-v1-")) {
-            status.setText("Clave OpenRouter no reconocida: debe comenzar con sk-or-v1-. Revisa que sea una API key activa."); return;
+            status.setText("Clave OpenRouter no reconocida: debe comenzar con sk-or-v1-. Revisa que sea una API key activa."); if(sendButton!=null)sendButton.setEnabled(true); return;
         }
-        if (key.isEmpty() && !url.startsWith("http://")) { status.setText("Falta la clave API del proveedor."); return; }
+        if (key.isEmpty() && !url.startsWith("http://")) { status.setText("Falta la clave API del proveedor."); if(sendButton!=null)sendButton.setEnabled(true); return; }
         prefs.edit().putString("endpoint",url).putString("key",key).putString("model",mdl).apply();
         transcript.append("\n\nTú: " + text); prompt.setText(""); status.setText("Consultando modelo…");
         worker.execute(() -> {
@@ -117,11 +126,11 @@ public class MainActivity extends Activity {
                     String detail = raw;
                     try { JSONObject err = new JSONObject(raw); if (err.has("error")) { Object e=err.get("error"); detail=e instanceof JSONObject?((JSONObject)e).optString("message",raw):String.valueOf(e); } } catch(Exception ignored) {}
                     final String msg = "HTTP " + code + " — " + detail;
-                    runOnUiThread(() -> status.setText(code==401 ? "Autenticación rechazada: " + msg + " Comprueba la clave en OpenRouter." : "Error del proveedor: " + msg)); return;
+                    runOnUiThread(() -> { status.setText(code==401 ? "Autenticación rechazada: " + msg + " Comprueba la clave del proveedor." : "Error del proveedor: " + msg); if(sendButton!=null)sendButton.setEnabled(true); }); return;
                 }
                 JSONObject result = new JSONObject(raw); String answer = result.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content","(respuesta vacía)");
-                runOnUiThread(() -> { transcript.append("\n\nSkillForge: " + answer); status.setText("Respuesta recibida."); });
-            } catch(Exception ex) { String msg=ex.getClass().getSimpleName()+": "+ex.getMessage(); runOnUiThread(() -> status.setText("Error de conexión: "+msg)); }
+                runOnUiThread(() -> { transcript.append("\n\nSkillForge: " + answer); status.setText("Respuesta recibida."); if(sendButton!=null)sendButton.setEnabled(true); });
+            } catch(Exception ex) { String msg=ex.getClass().getSimpleName()+": "+ex.getMessage(); runOnUiThread(() -> { status.setText("Error de conexión: "+msg); if(sendButton!=null)sendButton.setEnabled(true); }); }
             finally { if(c!=null)c.disconnect(); }
         });
     }

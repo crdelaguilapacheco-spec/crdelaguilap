@@ -316,7 +316,7 @@ enum class StudioAtmospherePreset(
 }
 
 data class SkillForgeUiState(
-    val currentDestination: AppDestination = AppDestination.SKILLS,
+    val currentDestination: AppDestination = AppDestination.VIDEO_STUDIO,
     val isDarkMode: Boolean = true,
     val skills: List<GeminiSkillInfo> = SkillCatalog.skills,
     val skillFilterQuery: String = "",

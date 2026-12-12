@@ -1,52 +1,71 @@
-# SkillForge Gemini backend (Python)
+# SkillForge backend
 
-This folder provides a server-side smoke test using Google's supported `google-genai` SDK and the Interactions API.
+This folder contains:
+- the Gemini Interactions API smoke test;
+- a FastAPI photo-to-video gateway for Kling AI, Runway and Luma Dream Machine.
 
-## Why server-side?
+## Security
 
-SkillForge is an Android/Kotlin app. Do not put `GEMINI_API_KEY` in the APK, `BuildConfig`, Android resources, or client-side code: an APK can be inspected and the key extracted. Keep the Gemini key on a trusted backend.
+Provider API keys belong only on the server. Never put them in the APK, Android resources, BuildConfig, GitHub commits, or chat. The gateway also requires `SKILLFORGE_BACKEND_TOKEN`. A static bearer token embedded in a distributed APK is extractable, so before public production release replace this simple shared-token check with Firebase App Check token verification and per-user authorization/rate limits. Do not deploy publicly with a weak token.
 
-## Setup
+## Run the video gateway locally
 
 From the repository root:
 
 ```bash
 python -m venv .venv
-# macOS/Linux:
+# Linux/macOS
 source .venv/bin/activate
-# Windows PowerShell:
-# .venv\Scripts\Activate.ps1
-
+# Windows PowerShell
+# .venv\\Scripts\\Activate.ps1
 pip install -r backend/requirements.txt
 cp backend/.env.example backend/.env
 ```
 
-Edit `backend/.env` and set `GEMINI_API_KEY` using a key created at https://aistudio.google.com/apikey. Never commit that file or paste the key into chat. The root `.gitignore` already ignores `.env`; keep the backend secret file untracked.
+Edit `backend/.env` locally. Add one or more provider API keys and a long random `SKILLFORGE_BACKEND_TOKEN`. Do not commit `backend/.env`.
 
-## Run the one-call test
+Start the API:
+
+```bash
+uvicorn backend.video_api:app --host 0.0.0.0 --port 8080
+```
+
+Health check: `GET /health`.
+
+Authenticated provider check:
+
+```bash
+curl http://localhost:8080/api/video/providers \\
+  -H "Authorization: Bearer $SKILLFORGE_BACKEND_TOKEN"
+```
+
+Generate a video with `POST /api/video/generate` using JSON fields:
+- `provider`: `auto`, `kling`, `runway`, or `luma`;
+- `prompt`;
+- `image_base64`: base64 image bytes (no data URI required);
+- `mime_type`: `image/jpeg`, `image/png`, or `image/webp`;
+- `aspect_ratio`: `9:16`, `16:9`, or `1:1`;
+- `duration_seconds`: 3–15;
+- `resolution`: `720p` or `1080p`.
+
+The response includes `provider`, `task_id`, `status`, and `model`. Poll `GET /api/video/tasks/{provider}/{task_id}` until the provider reports success and `video_url` is populated.
+
+Automatic selection uses the first configured provider in `SKILLFORGE_VIDEO_PROVIDER_ORDER` (default Kling, then Runway, then Luma). It only selects providers whose API key is present. It intentionally does not retry another provider after a generation request has been submitted or timed out: the first provider may have accepted a paid job, and retrying could double-charge. Configure provider billing and limits before use.
+
+## Provider API references
+
+- Kling: https://kling.ai/document-api/apiReference/model/imageToVideo
+- Runway: https://docs.dev.runwayml.com/guides/using-the-api/
+- Luma: https://docs.agents.lumalabs.ai/api/resources/generations/methods/create/
+
+Provider availability, models, durations, aspect ratios, credit use and billing depend on each account and can change. The gateway defaults are conservative; check provider documentation and your account access before production use.
+
+## Existing Gemini smoke test
+
+The original Gemini smoke test remains available:
 
 ```bash
 python backend/test_interactions.py
 ```
 
-The test uses `client.interactions.create` with `gemini-4-hydrogen` by default. Set `GEMINI_MODEL=gemini-4-carbon` in `backend/.env` to test the higher-reasoning model instead.
-
-## Android integration security
-
-The existing Android video repository currently reads `BuildConfig.GEMINI_API_KEY` and sends it directly to Google's API. That exposes the key in the distributed app. Before shipping, move Gemini calls behind an authenticated backend and validate Firebase Authentication plus Firebase App Check on every app-to-backend request. The Python smoke test here does not yet constitute a deployed backend or an authenticated production API.
-
-
-## Install Gemini developer tooling (run from the repository root)
-
-These commands install the official Gemini API developer skill and connect the Gemini documentation MCP server to a supported coding agent:
-
-```bash
-npx skills add google-gemini/gemini-skills --skill gemini-api-dev
-npx add-mcp https://gemini-api-docs-mcp.dev
-```
-
-Restart your coding agent after installation, then verify that the `gemini-api-dev` skill is listed and that the Gemini Docs MCP server is connected. Exact verification steps depend on the agent (for example, inspect its MCP server list/settings).
-
-## Create your API key
-
-I cannot create a key inside your Google account. Open https://aistudio.google.com/apikey, choose **Create API key**, and copy the key directly into your local `backend/.env`. Do not share it in chat or commit it to GitHub.
+Set `GEMINI_API_KEY` and optional `GEMINI_MODEL` in the local `backend/.env`.

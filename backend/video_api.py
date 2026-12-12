@@ -25,7 +25,7 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=6000)
     image_base64: str = Field(min_length=32)
     mime_type: Literal["image/jpeg", "image/png", "image/webp"] = "image/jpeg"
-    aspect_ratio: Literal["9:16", "16:9", "1:1"] = "9:16"
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
     duration_seconds: int = Field(default=10, ge=3, le=15)
     resolution: Literal["720p", "1080p"] = "720p"
 
@@ -112,7 +112,7 @@ def _create_runway(req: GenerateRequest) -> dict:
         "promptImage": _image_data_uri(req),
         "promptText": req.prompt + " Preserve the reference subject identity, face, age, hairstyle and clothing.",
         "model": model,
-        "ratio": "720:1280" if req.aspect_ratio == "9:16" else ("1280:720" if req.aspect_ratio == "16:9" else "960:960"),
+        "ratio": "768:1280" if req.aspect_ratio == "9:16" else "1280:768",
         "duration": 10 if req.duration_seconds >= 8 else 5,
     }
     data = _post(

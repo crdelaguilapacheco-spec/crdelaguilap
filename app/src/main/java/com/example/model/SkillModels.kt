@@ -327,7 +327,7 @@ data class SkillForgeUiState(
     val selectedPhotoDimensions: String? = null,
     val isImportingPhoto: Boolean = false,
     val photoImportError: String? = null,
-    val aspectRatio: VideoAspectRatio = VideoAspectRatio.LANDSCAPE_16_9,
+    val aspectRatio: VideoAspectRatio = VideoAspectRatio.PORTRAIT_9_16,
     val durationSeconds: Int = 10,
     val resolution: VideoResolution = VideoResolution.RES_720P,
     val videoModel: VideoGenerationModel = VideoGenerationModel.FIREBASE_AI_MOTION,

@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.SkillCatalog
+import com.example.data.VideoGatewayPreferences
 import com.example.model.CameraMotionPreset
 import com.example.model.StudioAtmospherePreset
 import com.example.model.VideoAspectRatio
@@ -98,11 +100,20 @@ fun VideoConfigurationCard(
         BuildConfig.OPENROUTER_API_KEY.isNotBlank() && BuildConfig.OPENROUTER_API_KEY != "MY_OPENROUTER_API_KEY"
     }
 
+    val context = LocalContext.current
+    val hasVideoGateway = remember {
+        runCatching {
+            val settings = VideoGatewayPreferences(context)
+            settings.baseUrl.startsWith("https://") && settings.accessToken.isNotBlank()
+        }.getOrDefault(false)
+    }
+
     val isSelectedModelReady = when (selectedVideoModel.authType) {
         VideoModelAuthType.FIREBASE_AI -> true
         VideoModelAuthType.FIREBASE_AI_IMAGE -> true
         VideoModelAuthType.OPENROUTER_API -> hasOpenRouterKey
         VideoModelAuthType.GEMINI_API -> hasGeminiKey
+        VideoModelAuthType.VIDEO_GATEWAY -> hasVideoGateway
     }
 
     Surface(

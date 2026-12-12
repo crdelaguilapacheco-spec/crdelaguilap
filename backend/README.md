@@ -50,7 +50,7 @@ Generate a video with `POST /api/video/generate` using JSON fields:
 
 The response includes `provider`, `task_id`, `status`, and `model`. Poll `GET /api/video/tasks/{provider}/{task_id}` until the provider reports success and `video_url` is populated.
 
-Automatic selection uses the first configured provider in `SKILLFORGE_VIDEO_PROVIDER_ORDER` (default Kling, then Runway, then Luma). It only selects providers whose API key is present. It intentionally does not retry another provider after a generation request has been submitted or timed out: the first provider may have accepted a paid job, and retrying could double-charge. Configure provider billing and limits before use.
+Automatic selection follows `SKILLFORGE_VIDEO_PROVIDER_ORDER` (default Kling, then Runway, then Luma) and skips providers without an API key. It may move to the next configured provider only when the upstream explicitly rejects the request before accepting a task (401, 402, 403 or 429). It never retries after a timeout or upstream 5xx, because a paid task may already exist and a retry could double-charge. Configure provider billing and limits before use.
 
 ## Deploy on Render
 

@@ -170,20 +170,29 @@ def generate(req: GenerateRequest, authorization: str | None = Header(default=No
     _auth(authorization)
     if len(req.image_base64) > 28 * 1024 * 1024:
         raise HTTPException(413, "Imagen demasiado grande; máximo 20 MB en Base64.")
+    creators = {"kling": _create_kling, "runway": _create_runway, "luma": _create_luma}
     if req.provider == "auto":
         configured = _configured_providers()
         if not configured:
             raise HTTPException(503, "No hay proveedores de video configurados en el servidor.")
-        selected = configured[0]
-    else:
-        selected = req.provider
-        if not _secret(selected):
-            raise HTTPException(503, f"Falta configurar {selected.upper()}_API_KEY en el servidor.")
-    # Never fall over to another provider after submission: a timeout could mean
-    # the first provider accepted a paid task. This avoids duplicate charges.
-    creators = {"kling": _create_kling, "runway": _create_runway, "luma": _create_luma}
-    result = creators[selected](req)
-    return {"ok": True, **result}
+        last_rejection: HTTPException | None = None
+        for candidate in configured:
+            try:
+                return {"ok": True, **creators[candidate](req)}
+            except HTTPException as exc:
+                # A provider may be skipped only when it explicitly rejected the
+                # request before accepting a task. Never retry after timeouts/5xx:
+                # an upstream task may exist and a retry could double-charge.
+                if exc.status_code in (401, 402, 403, 429):
+                    last_rejection = exc
+                    continue
+                raise
+        detail = last_rejection.detail if last_rejection else "No hay proveedores disponibles."
+        raise HTTPException(503, f"Ningún proveedor pudo aceptar la solicitud: {detail}")
+    selected = req.provider
+    if not _secret(selected):
+        raise HTTPException(503, f"Falta configurar {selected.upper()}_API_KEY en el servidor.")
+    return {"ok": True, **creators[selected](req)}
 
 
 @app.get("/api/video/tasks/{provider}/{task_id}")

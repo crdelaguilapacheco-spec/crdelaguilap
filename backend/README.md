@@ -52,6 +52,18 @@ The response includes `provider`, `task_id`, `status`, and `model`. Poll `GET /a
 
 Automatic selection uses the first configured provider in `SKILLFORGE_VIDEO_PROVIDER_ORDER` (default Kling, then Runway, then Luma). It only selects providers whose API key is present. It intentionally does not retry another provider after a generation request has been submitted or timed out: the first provider may have accepted a paid job, and retrying could double-charge. Configure provider billing and limits before use.
 
+## Deploy on Render
+
+The repository includes a `render.yaml` Blueprint. To deploy:
+1. Sign in to Render and choose **New → Blueprint**.
+2. Connect this GitHub repository and select the `feature/multimodel-video-backend` branch (or merge it first).
+3. Render reads `render.yaml` and creates the `skillforge-video-gateway` service.
+4. In the service environment, set `SKILLFORGE_BACKEND_TOKEN` to a long random value and add the API keys for the providers you actually have. Leave unused provider keys empty.
+5. Wait for the service health check to pass. Copy the public HTTPS service URL.
+6. In SkillForge Android, open **Ajustes → Proveedores Multimodelo**, paste the HTTPS URL and the same gateway token, then save.
+
+The free Render service may sleep when idle; the first request after inactivity can take longer. A real public launch should add Firebase App Check verification, user-specific rate limits, request-size limits at the edge, and monitoring before exposing paid generation endpoints.
+
 ## Provider API references
 
 - Kling: https://kling.ai/document-api/apiReference/model/imageToVideo

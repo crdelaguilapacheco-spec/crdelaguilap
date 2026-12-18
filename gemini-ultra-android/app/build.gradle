@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.geminiultra.mobile'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.geminiultra.mobile'
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName '0.12.1'
+    }
+}
